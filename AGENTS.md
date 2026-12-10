@@ -39,7 +39,7 @@ PR 流程按全局 skill `github-ci-flow` 执行。
 
 - CI 覆盖（`.github/workflows/ci.yml`，单 job `ci`）：gofmt 检查 → `go vet ./...` →
   清空集成测试环境变量（清单与 `scripts/test.sh` 的 unset 同步）→ `go test -race ./...` →
-  `GOOS=darwin/windows/linux go build ./...` 三平台交叉编译校验。全量测试与竞态检测以 CI 结果为准。
+  darwin-arm64 / darwin-amd64 / windows-amd64 / linux-amd64 四目标交叉编译校验（CI 按目标循环执行 `GOOS=... GOARCH=... go build ./...`）。全量测试与竞态检测以 CI 结果为准。
 - CI 覆盖不到、必须本地/真机验证的：`ANYDLNA_*` 集成测试需要真实媒体样本、在线流（ffmpeg/yt-dlp）、浏览器
   Cookie、局域网组播或真实 DLNA 设备（命令见 README「测试」），CI 不跑。
 - 发布走 GitHub Release（`.github/workflows/release.yml`）：tag 推送（`v*`）或手动触发（补发已有 tag）时，

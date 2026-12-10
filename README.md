@@ -49,7 +49,8 @@
 核心逻辑（DLNA 发现与控制、媒体探测转码、流服务、代理与 Cookies 管理）为**纯 Go 实现，无 cgo**，可在 macOS / Linux / Windows 上构建运行：
 
 ```bash
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...   # 交叉编译校验
+# 以 windows/amd64 为例；CI 另跑 darwin arm64/amd64 与 linux/amd64，共四目标
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
 ```
 
 系统代理读取按平台实现：macOS 用 `scutil --proxy`，Windows 读注册表 `Internet Settings`，Linux 读 GNOME `gsettings`；任何平台都同时支持 `HTTPS_PROXY` 等环境变量。
