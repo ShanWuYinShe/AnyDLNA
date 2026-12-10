@@ -626,7 +626,7 @@ func (t *Transcoder) buildDirectLocked(urls []string, headers []map[string]strin
 	if len(ups) == 2 {
 		mux.Handle("/a", ups[1])
 	}
-	srv := &http.Server{Handler: mux}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	t.directLn, t.directSrv, t.directUps = ln, srv, ups
 	t.directKey = key
 	t.directBase = "http://" + ln.Addr().String()
