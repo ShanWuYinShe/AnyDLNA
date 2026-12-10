@@ -89,6 +89,9 @@ func (h *cameraHub) start() error {
 	go func() {
 		_ = h.cmd.Wait()
 		close(h.done)
+		// 采集进程退出时也唤醒消费者：stdout 的 EOF 与进程退出谁先到
+		// 并不确定，两个入口都调用 markClosed（幂等）。
+		h.markClosed()
 	}()
 	go h.pump(stdout)
 	return nil
@@ -104,9 +107,22 @@ func (h *cameraHub) pump(stdout io.ReadCloser) {
 			h.write(buf[:n])
 		}
 		if err != nil {
+			// 采集进程退出/摄像头被拔时 stdout 会 EOF；必须置 closed 并广播，
+			// 否则阻塞在 read 的消费者会永远停在 cond.Wait 上，电视端黑屏挂死，
+			// 每路连接还泄漏一个 goroutine。
+			h.markClosed()
 			return
 		}
 	}
+}
+
+// markClosed 标记采集结束并唤醒全部等待中的消费者。幂等：stdout EOF 与
+// 进程退出监视都会调用，谁先到都不影响结果；调用方不得持有 h.mu。
+func (h *cameraHub) markClosed() {
+	h.mu.Lock()
+	h.closed = true
+	h.cond.Broadcast()
+	h.mu.Unlock()
 }
 
 // write 把一块数据追加进环形缓冲并唤醒等待中的消费者。
