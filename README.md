@@ -236,4 +236,7 @@ ANYDLNA_FAKETV_DISCOVER=1 go test ./internal/faketv/ -run TestDiscoverFindsFakeT
 # 设备格式协商集成测试（需局域网内有可访问的 DLNA 设备）：
 ANYDLNA_TV_HOST=192.168.1.100 go test ./internal/dlna/ -run TestRealDeviceProtocolInfoIntegration -v
 ANYDLNA_TV_HOST=192.168.1.100 go test . -run TestNegotiationEndToEnd -v
+# fuzz（与每周 fuzz workflow 相同的目标；本地可自行调整 fuzztime，目标列表见
+# .github/workflows/fuzz.yml）：
+go test ./internal/dlna -fuzz=FuzzParseSSDPHeaders -fuzztime=30s
 ```

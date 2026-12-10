@@ -1,0 +1,39 @@
+name: fuzz
+
+# 每周例行 fuzz + 手动触发。PR 只执行种子语料；长时间 fuzz 放在这里，
+# 避免拖慢每次 ci。失败时 go test 会把最小化输入写到 testdata/fuzz/ 并打印。
+on:
+  schedule:
+    - cron: "0 3 * * 1" # 每周一 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 安装 Go（版本取自 go.mod）
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: fuzz 解析器（6 个目标，每个 30s）
+        run: |
+          set -euo pipefail
+          fuzz() {
+            echo "== $1 $2 =="
+            go test "$1" -fuzz="$2" -fuzztime=30s
+          }
+          fuzz ./internal/dlna FuzzParseProtocolInfo
+          fuzz ./internal/dlna FuzzParseSSDPHeaders
+          fuzz ./internal/dlna FuzzParseSOAPFault
+          fuzz ./internal/media FuzzParseResolveDetail
+          fuzz ./internal/media FuzzFormatVariants
+          fuzz ./internal/media FuzzNormalizeSubtitleEncoding
