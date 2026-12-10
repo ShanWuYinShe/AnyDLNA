@@ -50,6 +50,28 @@ func TestResolveToolUnderGUIPath(t *testing.T) {
 // TestToolEnvIncludesSearchDirs 确认传给子进程的 PATH 已补上工具目录。
 // 这一点至关重要：yt-dlp 合并分离的音视频流时会自己调用 ffmpeg，
 // 若子进程 PATH 仍是精简值，yt-dlp 会因找不到 ffmpeg 而失败。
+// TestBuildToolPathBundledFirst 自带工具目录必须排在子进程 PATH 最前，
+// 保证 yt-dlp 调 ffmpeg/qjs 时与应用解析到的是同一版本；其余目录追加在
+// 原有 PATH 之后，避免遮蔽系统命令。
+func TestBuildToolPathBundledFirst(t *testing.T) {
+	sep := string(os.PathListSeparator)
+	got := buildToolPath("/usr/bin:/bin", []string{"/app/tools", "/opt/homebrew/bin"}, "/app/tools")
+	want := "/app/tools" + sep + "/usr/bin:/bin" + sep + "/opt/homebrew/bin"
+	if got != want {
+		t.Fatalf("PATH 顺序错误: got %q want %q", got, want)
+	}
+	// 无自带目录时保持原有 PATH 在前，其它目录追加。
+	got = buildToolPath("/usr/bin", []string{"/opt/homebrew/bin"}, "")
+	want = "/usr/bin" + sep + "/opt/homebrew/bin"
+	if got != want {
+		t.Fatalf("无自带目录时顺序错误: got %q want %q", got, want)
+	}
+	// 空 PATH 且无自带目录：只含搜索目录。
+	if got := buildToolPath("", []string{"/opt/homebrew/bin"}, ""); got != "/opt/homebrew/bin" {
+		t.Fatalf("空 PATH 组装错误: %q", got)
+	}
+}
+
 func TestToolEnvIncludesSearchDirs(t *testing.T) {
 	t.Setenv("PATH", minimalGUIPath)
 

@@ -159,29 +159,52 @@ func toolCmdContext(ctx context.Context, name string, args ...string) *exec.Cmd 
 	return cmd
 }
 
-// ToolEnv 返回供外部工具使用的环境变量：在继承当前环境的基础上，
-// 把工具的常见安装目录追加进 PATH（已存在的目录才会加入）。
+// ToolEnv 返回供外部工具使用的环境变量：在继承当前环境的基础上补 PATH。
+// 自带工具目录排最前（与应用自身 ResolveTool 的选择一致），其余常见安装
+// 目录追加在原有 PATH 之后（避免把 Homebrew 等目录插到系统命令前，影响
+// 子进程里其它命令的解析）。
 func ToolEnv() []string {
 	env := os.Environ()
 	extra := existingToolDirs()
 	if len(extra) == 0 {
 		return env
 	}
-	sep := string(os.PathListSeparator)
-	suffix := strings.Join(extra, sep)
+	bundled := bundledToolDir()
 
 	for i, kv := range env {
 		if strings.HasPrefix(kv, "PATH=") {
-			current := strings.TrimPrefix(kv, "PATH=")
-			if current == "" {
-				env[i] = "PATH=" + suffix
-			} else {
-				env[i] = "PATH=" + current + sep + suffix
-			}
+			env[i] = "PATH=" + buildToolPath(strings.TrimPrefix(kv, "PATH="), extra, bundled)
 			return env
 		}
 	}
-	return append(env, "PATH="+suffix)
+	return append(env, "PATH="+buildToolPath("", extra, bundled))
+}
+
+// buildToolPath 组装子进程 PATH：
+//
+//	bundled : currentPATH : 其余工具目录
+//
+// 单独成函数便于单测（bundledToolDir 依赖可执行文件位置，测试环境通常为空）。
+func buildToolPath(current string, dirs []string, bundled string) string {
+	sep := string(os.PathListSeparator)
+	var parts []string
+	if bundled != "" {
+		parts = append(parts, bundled)
+	}
+	if current != "" {
+		parts = append(parts, current)
+	}
+	var rest []string
+	for _, dir := range dirs {
+		if dir == "" || dir == bundled {
+			continue
+		}
+		rest = append(rest, dir)
+	}
+	if len(rest) > 0 {
+		parts = append(parts, strings.Join(rest, sep))
+	}
+	return strings.Join(parts, sep)
 }
 
 // existingToolDirs 返回真实存在的工具安装目录（已去重）。
