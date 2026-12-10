@@ -84,8 +84,9 @@ func WriteNetscapeCookieFile(path string, cookies []Cookie) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("创建 Cookies 目录失败: %w", err)
 	}
-	// Cookies 含登录凭证，权限限定为当前用户可读写。
-	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+	// Cookies 含登录凭证，权限限定为当前用户可读写；原子写入避免保存途中
+	// 被杀留下半截文件（yt-dlp 会读到不完整的登录态）。
+	if err := writeFileAtomic(path, []byte(sb.String()), 0o600); err != nil {
 		return fmt.Errorf("写入 Cookies 文件失败: %w", err)
 	}
 	return nil
