@@ -62,3 +62,25 @@ func TestCurrentStreamTracksVariant(t *testing.T) {
 		t.Errorf("切换后应返回候选编码，实际 %s/%d", v, h)
 	}
 }
+
+// TestEffectivePlanKeepsCapsAndContainer 传输层重算方案时必须带上设备能力，
+// 且不能改掉会话已注册的容器：
+//   - 设备声明支持 HEVC 时，换到 HEVC 候选仍应直通而不是转码；
+//   - FMP4 会话的 MIME 已按 video/mp4 注册，重算成 MPEG-TS 会导致头体不一致。
+func TestEffectivePlanKeepsCapsAndContainer(t *testing.T) {
+	tc := &Transcoder{
+		srcURL: "https://example.com/v",
+		plan:   Plan{Mode: OutputRemux, Container: ContainerFMP4, CopyVideo: true, CopyAudio: true},
+		caps:   DeviceCapabilities{Queried: true, SupportsHEVC: true},
+		directUps: []*Upstream{{
+			videoCodec: "hev1.1.6.L150", audioCodec: "mp4a.40.2", height: 2160,
+		}},
+	}
+	got := tc.effectivePlanLocked()
+	if !got.CopyVideo {
+		t.Error("设备声明支持 HEVC 时，HEVC 候选应保持免转码直通")
+	}
+	if got.Container != ContainerFMP4 {
+		t.Errorf("容器应保持会话注册时的 FMP4，实得 %s", got.Container)
+	}
+}

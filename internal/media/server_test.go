@@ -1,13 +1,17 @@
 package media
 
 import (
+	"bytes"
+	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // newTestFile 生成临时视频字节文件供直出测试。
@@ -210,5 +214,41 @@ func TestStreamServerIfRange(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if string(body) != "0123" {
 		t.Errorf("分段内容不符: %q; 期望 %q", string(body), "0123")
+	}
+}
+
+// TestAddTranscodeURLWithCapsStoresCapabilities 会话构造时必须把设备能力
+// 带进转码器：否则传输层换候选/刷新直链后重算输出方案只能按零值保守处理，
+// 设备能解的 HEVC/AC3 会被误判为必须转码，FMP4 会话也可能被改回 MPEG-TS。
+func TestAddTranscodeURLWithCapsStoresCapabilities(t *testing.T) {
+	payload := make([]byte, upstreamChunkSize)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "v.mp4", time.Now(), bytes.NewReader(payload))
+	}))
+	defer origin.Close()
+
+	ss := &StreamServer{sessions: map[string]*session{}}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	caps := DeviceCapabilities{Queried: true, SupportsHEVC: true, SupportsAC3: true}
+	plan := Plan{Mode: OutputRemux, Container: ContainerFMP4, CopyVideo: true, CopyAudio: true}
+	id, err := ss.AddTranscodeURLWithCaps(ctx, "https://example.com/watch?v=1", "t", false,
+		Options{ProxyMode: ProxyModeNone}, plan, "Youtube", []string{origin.URL}, nil, caps)
+	if err != nil {
+		t.Fatalf("注册会话失败: %v", err)
+	}
+	defer ss.Remove(id)
+
+	ss.mu.Lock()
+	sess := ss.sessions[id]
+	ss.mu.Unlock()
+	if sess == nil || sess.tc == nil {
+		t.Fatal("会话或转码器未注册")
+	}
+	if !sess.tc.caps.Queried || !sess.tc.caps.SupportsHEVC || !sess.tc.caps.SupportsAC3 {
+		t.Fatalf("设备能力未传入转码器: %+v", sess.tc.caps)
 	}
 }

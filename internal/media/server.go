@@ -150,7 +150,18 @@ func (s *StreamServer) AddTranscodeURL(ctx context.Context, url, title string, i
 // AddTranscodeURLWithHeaders 同 AddTranscodeURL，额外接收每条直链必需的
 // HTTP 请求头（与 urls 一一对应）。
 func (s *StreamServer) AddTranscodeURLWithHeaders(ctx context.Context, url, title string, isLive bool, opts Options, plan Plan, extractor string, urls []string, headers []map[string]string) (string, error) {
+	return s.AddTranscodeURLWithCaps(ctx, url, title, isLive, opts, plan, extractor, urls, headers, DeviceCapabilities{})
+}
+
+// AddTranscodeURLWithCaps 同 AddTranscodeURLWithHeaders，并带上目标设备声明的
+// 接收能力（ConnectionManager 的 GetProtocolInfo 结果）。
+//
+// 传输层在换候选/刷新直链后会按「实际在用的流」重算输出方案；没有设备能力
+// 时只能按零值保守处理——设备明明支持 HEVC/AC3 也会被重算成转码，或者把投屏
+// 时按设备选择的 FMP4 会话改回 MPEG-TS（响应头仍声明 video/mp4，设备黑屏）。
+func (s *StreamServer) AddTranscodeURLWithCaps(ctx context.Context, url, title string, isLive bool, opts Options, plan Plan, extractor string, urls []string, headers []map[string]string, caps DeviceCapabilities) (string, error) {
 	tc := NewURLTranscoderWithHeaders(url, isLive, opts, plan, extractor, urls, headers)
+	tc.caps = caps
 	if err := tc.PrefetchDirect(ctx); err != nil {
 		return "", err
 	}
