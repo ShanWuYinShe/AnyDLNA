@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # Go 模块（go.mod / go.sum），由 CI 的 go vet / build / test 验证。
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  # GitHub Actions 已固定到 commit SHA；由 Dependabot 更新 SHA 并保留版本注释。
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
