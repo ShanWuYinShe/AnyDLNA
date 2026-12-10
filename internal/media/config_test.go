@@ -1,8 +1,10 @@
 package media
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +129,73 @@ func TestLoadConfigMissingOrBroken(t *testing.T) {
 	}
 	if got := LoadConfig(); got.ProxyMode != ProxyModeSystem {
 		t.Errorf("配置损坏时应回退默认配置: %+v", got)
+	}
+	// 坏配置必须改名留证，而不是被静默丢弃。
+	bad := path + ".bad"
+	data, err := os.ReadFile(bad)
+	if err != nil {
+		t.Fatalf("损坏配置应另存为 .bad 留证: %v", err)
+	}
+	if !strings.Contains(string(data), "这不是合法 JSON") {
+		t.Errorf(".bad 文件应保留原始内容，实际: %q", data)
+	}
+}
+
+// TestSaveConfigAtomicAndPermissions 保存配置应原子替换目标文件：
+// 内容完整、权限 0600、不残留临时文件；已存在的宽松权限文件会被替换。
+func TestSaveConfigAtomicAndPermissions(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("HOME", dir)
+
+	path, err := ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟旧版本留下的 0644 配置文件。
+	if err := os.WriteFile(path, []byte(`{"proxyMode":"system","cookieMode":"none"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{
+		ProxyMode:  ProxyModeManual,
+		ProxyURL:   "http://127.0.0.1:10809",
+		CookieMode: CookieModeNone,
+		Quality:    Quality720,
+	}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Config
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("保存后的配置不是完整 JSON: %v\n%s", err, data)
+	}
+	if got.ProxyURL != cfg.ProxyURL || got.Quality != Quality720 {
+		t.Fatalf("配置内容错误: %+v", got)
+	}
+
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
+		t.Fatalf("配置文件权限应为 0600，实际 %o", st.Mode().Perm())
+	}
+
+	leftovers, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".config.json.tmp-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("原子写入不应残留临时文件: %v", leftovers)
 	}
 }
 

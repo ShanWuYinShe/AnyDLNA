@@ -67,17 +67,19 @@ func NewApp() *App {
 // startup 在应用启动时创建流服务、加载配置并开启设备广播常驻监听。
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-	a.mu.Lock()
-	a.cfg = media.LoadConfig()
-	a.mu.Unlock()
 
 	// 文件日志先行：GUI 的 stdout 用户看不见，之后所有 logf/标准 log
-	// 都落到数据目录的日志文件，出问题直接看文件。
+	// 都落到数据目录的日志文件，出问题直接看文件。配置加载放在日志之后，
+	// 配置损坏时的留证日志（另存 .bad）才能落进日志文件。
 	if path, err := media.InitDiagLog(); err != nil {
 		runtime.LogWarningf(ctx, "诊断日志初始化失败（仅影响落盘）: %v", err)
 	} else {
 		runtime.LogInfof(ctx, "诊断日志: %s", path)
 	}
+
+	a.mu.Lock()
+	a.cfg = media.LoadConfig()
+	a.mu.Unlock()
 
 	// 启动自检：记录外部工具的实际解析结果。GUI 应用不继承 shell 的 PATH，
 	// 工具「装了却找不到」是最容易误判的一类问题，这里留下可核对的依据。

@@ -152,6 +152,15 @@ func LoadConfig() Config {
 		LegacyCookieBrowser string `json:"cookie_browser"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
+		// 不要把坏配置静默丢掉：改名留证，用户/支持人员能看到现场；然后按
+		// 默认配置启动（配置损坏不应阻塞应用）。日志在 startup 里已先于
+		// 配置加载初始化，因此这条会落到诊断日志文件。
+		bad := path + ".bad"
+		if renameErr := os.Rename(path, bad); renameErr != nil {
+			Diagf("配置文件损坏且无法另存: %v（原错误: %v）", renameErr, err)
+		} else {
+			Diagf("配置文件损坏，已另存为 %s: %v", bad, err)
+		}
 		return DefaultConfig()
 	}
 
@@ -249,5 +258,37 @@ func SaveConfig(c Config) error {
 	}
 	// 0600：手动代理地址可能内嵌认证信息（user:pass@host），配置目录
 	// 不必比 Cookies 文件（0600）更宽松。
-	return os.WriteFile(path, data, 0o600)
+	return writeFileAtomic(path, data, 0o600)
+}
+
+// writeFileAtomic 以原子方式写入文件：同目录临时文件 → fsync → rename。
+//
+// 直接 os.WriteFile 会先截断目标文件，写到一半被杀/断电就留下半截 JSON；
+// 而 LoadConfig 对损坏文件只能回退默认值，用户的代理（可能含密码）、
+// 清晰度与 Cookies 模式会静默丢失。rename 覆盖后权限取自临时文件（0600），
+// 不会保留旧文件更宽松的权限。
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }() // rename 成功后是空操作
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
