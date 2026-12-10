@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -193,6 +194,55 @@ func TestResolveExecutable(t *testing.T) {
 		if info.Mode().Perm()&0o111 == 0 && os.PathSeparator == '/' {
 			t.Errorf("浏览器文件不可执行: %s", b.Path)
 		}
+	}
+}
+
+// TestWatchProcessClearsStateOnExit 浏览器被用户手动关闭或崩溃后，Running
+// 必须变 false 并清空端口/路径。旧实现依赖 cmd.ProcessState，而它只有 Wait
+// 之后才非空、代码里又没有任何 reaper，导致状态永远显示「运行中」，下一次
+// 「打开登录窗口」会复用已失效的端口并报「打开新标签页失败」。
+func TestWatchProcessClearsStateOnExit(t *testing.T) {
+	// 用测试二进制自身当被测进程：无需依赖本机浏览器，跨平台可用。
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(t.TempDir())
+	m.mu.Lock()
+	done := m.watchProcessLocked(cmd, "fake-browser")
+	m.mu.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("进程退出后 reaper 未关闭 done 通道")
+	}
+	if m.Running() {
+		t.Fatal("进程退出后 Running 必须为 false")
+	}
+	m.mu.Lock()
+	port, path, exe := m.port, m.path, m.exe
+	m.mu.Unlock()
+	if port != 0 || path != "" || exe != "" {
+		t.Fatalf("退出后应清空状态: port=%d path=%q exe=%q", port, path, exe)
+	}
+}
+
+// TestWaitDevToolsPortAbortsWhenProcessExited 子进程提前退出时，等待端口
+// 必须立即失败；否则 profile 被残留实例占用时会干等满 30 秒再报误导性错误。
+func TestWaitDevToolsPortAbortsWhenProcessExited(t *testing.T) {
+	done := make(chan struct{})
+	close(done)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, _, err := waitDevToolsPort(ctx, filepath.Join(t.TempDir(), "DevToolsActivePort"), done)
+	if err == nil {
+		t.Fatal("进程已退出时应返回错误")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("进程已退出时应立即返回，实际耗时 %s", elapsed)
 	}
 }
 
