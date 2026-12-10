@@ -181,7 +181,11 @@ func isRendererTarget(nt string) bool {
 // parseSSDPHeaders 解析一条 SSDP 报文：返回报文种类与头字段（键统一大写）。
 func parseSSDPHeaders(data []byte) (kind string, headers map[string]string) {
 	text := string(data)
-	lines := strings.Split(text, "\r\n")
+	// SSDP 规范要求 CRLF，但部分嵌入式固件只发 LF 或混用两种换行；
+	// 直接按 CRLF 切分会把整个报文当成一行、丢失 LOCATION。
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	lines := strings.Split(text, "\n")
 	if len(lines) == 0 {
 		return "other", nil
 	}

@@ -24,10 +24,30 @@ type ProtocolInfo struct {
 	Profile string
 }
 
-// MatchesMIME 报告该条目是否精确匹配给定 MIME 类型。
-// 部分设备会把类型写成 video/x-mp4 等变体，这里统一归一化后比较。
+// MatchesMIME 报告该条目是否匹配给定 MIME 类型。
+// 部分设备会把类型写成 video/x-mp4 等变体，这里统一归一化后比较；
+// 同时支持设备用 "*"、"*/*"、"video/*" 这类通配声明（规范允许）。
 func (p ProtocolInfo) MatchesMIME(mime string) bool {
-	return NormalizeMIME(p.MIME) == NormalizeMIME(mime)
+	have := NormalizeMIME(p.MIME)
+	want := NormalizeMIME(mime)
+	if have == want || have == "*" || have == "*/*" {
+		return true
+	}
+	if strings.HasSuffix(have, "/*") {
+		return strings.HasPrefix(want, strings.TrimSuffix(have, "*"))
+	}
+	return false
+}
+
+// UsableForHTTPGet 报告该 Sink 条目是否能通过本应用的 HTTP 流播放。
+// 设备可能同时声明 rtsp 等其它传输协议；把 rtsp 条目算作「支持该 MIME」
+// 会让应用把 HTTP URL 下发给只认 RTSP 的设备，起播必然失败。
+func (p ProtocolInfo) UsableForHTTPGet() bool {
+	switch strings.ToLower(strings.TrimSpace(p.Protocol)) {
+	case "", "*", "http-get":
+		return true
+	}
+	return false
 }
 
 // mimeAliases 把同一格式的常见写法归一化，便于跨厂商比较。
@@ -146,7 +166,7 @@ func (c ProtocolCapabilities) SupportsMIME(mime string) bool {
 		return false
 	}
 	for _, info := range c.Sink {
-		if info.MatchesMIME(mime) {
+		if info.UsableForHTTPGet() && info.MatchesMIME(mime) {
 			return true
 		}
 	}
@@ -160,6 +180,9 @@ func (c ProtocolCapabilities) SupportsHEVC() bool {
 		return false
 	}
 	for _, info := range c.Sink {
+		if !info.UsableForHTTPGet() {
+			continue
+		}
 		mime := NormalizeMIME(info.MIME)
 		if mime == "video/hevc" {
 			return true
@@ -181,6 +204,9 @@ func (c ProtocolCapabilities) SupportsAC3() bool {
 		return false
 	}
 	for _, info := range c.Sink {
+		if !info.UsableForHTTPGet() {
+			continue
+		}
 		mime := NormalizeMIME(info.MIME)
 		if mime == "audio/ac3" || mime == "audio/eac3" {
 			return true
@@ -197,6 +223,9 @@ func (c ProtocolCapabilities) VideoMIMEs() []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, info := range c.Sink {
+		if !info.UsableForHTTPGet() {
+			continue
+		}
 		mime := NormalizeMIME(info.MIME)
 		if !strings.HasPrefix(mime, "video/") || seen[mime] {
 			continue
