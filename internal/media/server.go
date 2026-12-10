@@ -54,7 +54,7 @@ func NewStreamServer() (*StreamServer, error) {
 	mux.HandleFunc("/f/", s.serveDirect)
 	mux.HandleFunc("/t/", s.serveTranscode)
 	mux.HandleFunc("/s/", s.serveSubtitle)
-	s.server = &http.Server{Handler: mux}
+	s.server = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		if err := s.server.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Printf("流服务退出: %v", err)
