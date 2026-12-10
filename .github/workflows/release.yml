@@ -1,7 +1,8 @@
 # 发布流程：tag 推送（v*）或手动触发时，在 macOS arm64 runner 上构建
 # AnyDLNA.app（wails build + 自带工具打包 + adhoc 重签），zip 后创建 GitHub
 # Release 并附产物。测试与交叉编译由 CI workflow（ci.yml）在同 commit 上
-# 负责，这里只做构建与分发，不重复跑测试。
+# 负责，这里只做构建与分发，不重复跑测试；发布前会等待并校验同 commit 的
+# ci.yml push run 为成功，红灯 commit 不会被构建发布。
 #
 # 触发方式：
 #   - 推送新 tag：git push origin vX.Y.Z（tag 纪律见 RELEASE.md）
@@ -22,10 +23,16 @@ on:
         description: '要构建并发布 Release 的已有 tag（如 v1.3.0）'
         required: true
         type: string
+      skip_ci_gate:
+        description: '仅补发历史 tag 时使用：跳过同 commit CI 校验'
+        required: false
+        default: false
+        type: boolean
 
-# 创建 Release 需要写 contents 权限。
+# 创建 Release 需要写 contents 权限；读取同 commit 的 ci.yml run 需要 actions: read。
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -36,6 +43,7 @@ jobs:
     # 必须是 arm64 runner：bundle-tools.sh 的 ffmpeg 静态包仅提供 arm64
     # 构建，脚本开头会校验 uname -m。
     runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - name: 检出代码（手动触发时检出指定 tag）
         uses: actions/checkout@v7.0.1
@@ -49,8 +57,47 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: 安装 wails CLI（与 go.mod 中 wails/v2 同版本）
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
+      # 同一 commit 的 CI 与 Release 会并行启动：这里等待 ci.yml 的 push run
+      # 结束并要求 success，避免「CI 红着也照常发布」。
+      - name: 校验同 commit 的 CI 为绿
+        if: ${{ inputs.skip_ci_gate != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          echo "commit=$SHA"
+          deadline=$((SECONDS + 1200))
+          while :; do
+            run="$(gh run list --workflow=ci.yml --commit "$SHA" --event push --limit 1 --json databaseId,status,conclusion --jq '.[0] // empty' 2>/dev/null || true)"
+            if [ -n "$run" ]; then
+              id="$(printf '%s' "$run" | jq -r '.databaseId')"
+              status="$(printf '%s' "$run" | jq -r '.status')"
+              conclusion="$(printf '%s' "$run" | jq -r '.conclusion // ""')"
+              echo "ci run $id status=$status conclusion=$conclusion"
+              if [ "$status" = "completed" ]; then
+                if [ "$conclusion" = "success" ]; then
+                  exit 0
+                fi
+                echo "::error::同 commit 的 CI 未通过（${conclusion}），拒绝发布"
+                exit 1
+              fi
+            else
+              echo "等待 ci.yml 在 $SHA 上的 push run 出现…"
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::等待同 commit CI 超时（20 分钟）"
+              exit 1
+            fi
+            sleep 15
+          done
+
+      - name: 安装 wails CLI（版本取自 go.mod）
+        run: |
+          set -euo pipefail
+          WVER="$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v2)"
+          echo "wails/v2 $WVER"
+          go install "github.com/wailsapp/wails/v2/cmd/wails@${WVER}"
 
       - name: 构建（wails build → 自带工具打包 → adhoc 重签）
         run: ./scripts/build-app.sh
@@ -62,7 +109,7 @@ jobs:
           PLIST_VER="$(defaults read "$PWD/build/bin/AnyDLNA.app/Contents/Info.plist" CFBundleShortVersionString)"
           echo "tag=$TAG 版本=$VER Info.plist=$PLIST_VER"
           if [ "$PLIST_VER" != "$VER" ]; then
-            echo "::error::版本不一致：Info.plist=$PLIST_VER，tag=$TAG"
+            echo "::error::版本不一致：Info.plist=${PLIST_VER}，tag=${TAG}"
             exit 1
           fi
 
@@ -72,13 +119,17 @@ jobs:
           ditto -c -k --keepParent build/bin/AnyDLNA.app "AnyDLNA-${TAG}-macos-arm64.zip"
           ls -lh AnyDLNA-*.zip
 
-      - name: 创建 Release 并上传产物
+      - name: 创建或更新 Release 并上传产物
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
-          gh release create "$TAG" \
-            --title "AnyDLNA $TAG" \
-            --generate-notes \
-            AnyDLNA-${TAG}-macos-arm64.zip
+          ZIP="AnyDLNA-${TAG}-macos-arm64.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，覆盖上传产物"
+            gh release upload "$TAG" "$ZIP" --clobber
+          else
+            gh release create "$TAG" --title "AnyDLNA $TAG" --generate-notes "$ZIP"
+          fi
           gh release view "$TAG" --json assets,url --jq '{url, assets: [.assets[].name]}'

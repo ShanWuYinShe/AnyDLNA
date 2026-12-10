@@ -32,7 +32,10 @@ echo "== 2/3 打包自带工具"
 # 手动流程见 RELEASE.md（需要 Apple Developer 账号）。
 echo "== 3/3 重新签名（塞文件后原签名失效，adhoc 重签）"
 codesign --force --deep --sign - "$APP"
-codesign --verify --deep --strict "$APP" 2>&1 | head -n 3 || true
+# 校验失败必须让构建失败：签名无效的产物发布出去会被 Gatekeeper 拦截，
+# 而 set -e 管不到「管道 + || true」。
+codesign --verify --deep --strict "$APP"
+echo "签名校验通过"
 
 echo "== 完成：$APP"
 ls -la "$APP/Contents/Resources/tools"

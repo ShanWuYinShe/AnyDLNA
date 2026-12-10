@@ -6,9 +6,14 @@ on:
   push:
   pull_request:
 
+# 只读仓库内容即可：测试与构建不需要写权限，显式收紧 token 权限。
+permissions:
+  contents: read
+
 jobs:
   ci:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: 检出代码
         uses: actions/checkout@v7.0.1
@@ -36,20 +41,28 @@ jobs:
       # 默认套件离线、可重复。修改变量清单时两处必须同步。
       - name: 清空集成测试环境变量（与 scripts/test.sh 同步）
         run: |
-          echo "ANYDLNA_PROBE_SAMPLE=" >> "$GITHUB_ENV"
-          echo "ANYDLNA_TV_HOST=" >> "$GITHUB_ENV"
-          echo "ANYDLNA_STREAM_ITEST=" >> "$GITHUB_ENV"
-          echo "ANYDLNA_STREAM_SAMPLE_DIR=" >> "$GITHUB_ENV"
-          echo "ANYDLNA_BROWSER_ITEST=" >> "$GITHUB_ENV"
-          echo "ANYDLNA_FAKETV_DISCOVER=" >> "$GITHUB_ENV"
+          {
+            echo "ANYDLNA_PROBE_SAMPLE="
+            echo "ANYDLNA_TV_HOST="
+            echo "ANYDLNA_STREAM_ITEST="
+            echo "ANYDLNA_STREAM_SAMPLE_DIR="
+            echo "ANYDLNA_BROWSER_ITEST="
+            echo "ANYDLNA_FAKETV_DISCOVER="
+            echo "ANYDLNA_BILI_PAGE="
+            echo "ANYDLNA_CAMERA_ITEST="
+            echo "ANYDLNA_CAMERA_MONITOR="
+          } >> "$GITHUB_ENV"
 
       - name: go test（含 -race；集成用例无环境变量时自动跳过）
         run: go test -race ./...
 
-      # 等价于 GOOS 三平台矩阵：核心逻辑无 cgo，三平台交叉编译均应通过。
-      - name: 交叉编译校验（darwin / windows / linux）
+      # 交叉编译校验：核心逻辑无 cgo，三平台均应通过；darwin/arm64 是唯一
+      # 正式发布目标（Release 用 arm64 runner），必须显式设置 GOARCH。
+      - name: 交叉编译校验（darwin-arm64 / darwin-amd64 / windows-amd64 / linux-amd64）
         run: |
-          for goos in darwin windows linux; do
-            echo "== GOOS=$goos =="
-            GOOS="$goos" go build ./...
+          for target in "darwin arm64" "darwin amd64" "windows amd64" "linux amd64"; do
+            goos="${target%% *}"
+            goarch="${target##* }"
+            echo "== GOOS=${goos} GOARCH=${goarch} =="
+            GOOS="${goos}" GOARCH="${goarch}" go build ./...
           done

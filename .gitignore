@@ -11,6 +11,7 @@ build/windows/installer/tmp/
 .v2c/
 # 并行开发用的 git worktree 目录
 .worktrees/
+.agents/worktrees/
 
 # IDEs
 .idea
