@@ -340,7 +340,13 @@ func (up *Upstream) stat() error {
 	if err != nil {
 		return fmt.Errorf("连接上游 %s 失败: %w", shortHost(up.url), err)
 	}
-	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
+	defer func() {
+		// 只排空少量字节以便复用连接，绝不读完 200 的整个响应体：
+		// 上游忽略 Range 时那等于整个视频，会把「探测」变成全量下载
+		// （大文件白读数百 MB，或在 20s 超时后失败）。
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 		up.ranged = true
