@@ -57,10 +57,16 @@ func TestListenAlive(t *testing.T) {
 		t.Skip("回环组播未到达（环境限制），跳过")
 	}
 
-	// 同一 LOCATION 的重复广播应被去重：只可能收到真实设备包，不应再收到测试包。
-	send()
-	if recvTest(1 * time.Second) {
-		t.Fatal("重复 LOCATION 未去重")
+	// 同一 LOCATION 的重复广播必须继续投递：永久去重已从 ListenAlive 下移到
+	// WatchRenderers（成功/失败分别用 TTL 抑制）。在监听层永久丢弃会让首次
+	// 描述失败、只广播不应答搜索的设备再也没有重试机会。
+	// 连发 3 次，避免单个组播包丢失把新实现误判成失败；旧实现会全部丢弃。
+	for i := 0; i < 3; i++ {
+		send()
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !recvTest(3 * time.Second) {
+		t.Fatal("重复 LOCATION 被永久去重，设备无法重试描述")
 	}
 }
 
@@ -68,11 +74,11 @@ func TestListenAlive(t *testing.T) {
 // 过期条目直接删除；仍超限时保留最新的 limit 条、淘汰最旧的。
 func TestPruneLastDescLocked(t *testing.T) {
 	now := time.Now()
-	m := map[string]time.Time{
-		"old":     now.Add(-2 * descDedupTTL), // 过期：直接删
-		"mid":     now.Add(-time.Minute),
-		"fresh":   now,
-		"mid-old": now.Add(-2 * time.Minute),
+	m := map[string]descAttempt{
+		"old":     {at: now.Add(-2 * descDedupTTL)}, // 过期：直接删
+		"mid":     {at: now.Add(-time.Minute), ok: true},
+		"fresh":   {at: now, ok: true},
+		"mid-old": {at: now.Add(-2 * time.Minute)},
 	}
 	pruneLastDescLocked(m, now, 2)
 	if _, ok := m["old"]; ok {
@@ -92,9 +98,36 @@ func TestPruneLastDescLocked(t *testing.T) {
 	}
 
 	// 未超限时不淘汰：只有过期清理生效。
-	m2 := map[string]time.Time{"a": now, "b": now}
+	m2 := map[string]descAttempt{"a": {at: now}, "b": {at: now}}
 	pruneLastDescLocked(m2, now, 2)
 	if len(m2) != 2 {
 		t.Errorf("未超限不应淘汰: %v", m2)
+	}
+}
+
+// TestShouldDescribeLocked 描述成功后的抑制窗口远长于失败后的重试间隔：
+// 成功设备 10 分钟内不重复解析，失败设备 30 秒后即可随下一次广播重试。
+func TestShouldDescribeLocked(t *testing.T) {
+	now := time.Now()
+	m := map[string]descAttempt{
+		"fresh-ok":   {at: now.Add(-time.Minute), ok: true},
+		"stale-ok":   {at: now.Add(-descDedupTTL - time.Second), ok: true},
+		"fresh-fail": {at: now.Add(-time.Second)},
+		"stale-fail": {at: now.Add(-descRetryTTL - time.Second)},
+	}
+	cases := []struct {
+		loc  string
+		want bool
+	}{
+		{"missing", true},
+		{"fresh-ok", false},
+		{"stale-ok", true},
+		{"fresh-fail", false},
+		{"stale-fail", true},
+	}
+	for _, c := range cases {
+		if got := shouldDescribeLocked(m, c.loc, now); got != c.want {
+			t.Errorf("%s: 期望 %v，实得 %v", c.loc, c.want, got)
+		}
 	}
 }
