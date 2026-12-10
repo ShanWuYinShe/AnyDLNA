@@ -52,7 +52,9 @@ func Probe(ctx context.Context, path string) (*Info, error) {
 		return nil, err
 	}
 	if info.SubtitlePath == "" && HasFFmpeg() {
-		subCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		// 探测流信息与真正提取字幕各有自己的超时（3s/10s），父 ctx 需要
+		// 覆盖两者，否则提取刚开始就被取消，表现为「内嵌字幕时有时无」。
+		subCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		if sub, err := ExtractEmbeddedSubtitle(subCtx, path); err == nil && sub != "" {
 			info.SubtitlePath = sub
 		}

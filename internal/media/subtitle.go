@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -58,25 +59,70 @@ func FindExternalSubtitle(videoPath string) string {
 		}
 	}
 
-	// 3. 扫描同目录下以 base 开头的所有字幕文件（模糊匹配，处理如 video.zh-CN.default.srt）
+	// 3. 扫描同目录下以 base 开头的字幕文件（模糊匹配，处理如
+	// video.zh-CN.default.srt）。前缀后必须是分隔符，否则 movie2.srt /
+	// movie-trailer.srt 这类「另一部影片」会被当成当前视频的字幕。
 	entries, err := os.ReadDir(dir)
 	if err == nil {
+		type candidate struct {
+			name string
+			prio int
+		}
+		var cands []candidate
+		baseLower := strings.ToLower(base)
 		for _, entry := range entries {
 			if entry.IsDir() {
 				continue
 			}
 			name := entry.Name()
-			if strings.HasPrefix(strings.ToLower(name), strings.ToLower(base)) {
-				lowerName := strings.ToLower(name)
-				if strings.HasSuffix(lowerName, ".srt") || strings.HasSuffix(lowerName, ".vtt") ||
-					strings.HasSuffix(lowerName, ".ass") || strings.HasSuffix(lowerName, ".ssa") {
-					return filepath.Join(dir, name)
-				}
+			lower := strings.ToLower(name)
+			if !strings.HasPrefix(lower, baseLower) {
+				continue
 			}
+			rest := lower[len(baseLower):]
+			if rest == "" || !isSubtitleNameSeparator(rest[0]) {
+				continue
+			}
+			prio := subtitleExtensionPriority(lower)
+			if prio < 0 {
+				continue
+			}
+			cands = append(cands, candidate{name: name, prio: prio})
+		}
+		sort.SliceStable(cands, func(i, j int) bool {
+			if cands[i].prio != cands[j].prio {
+				return cands[i].prio < cands[j].prio
+			}
+			return cands[i].name < cands[j].name
+		})
+		if len(cands) > 0 {
+			return filepath.Join(dir, cands[0].name)
 		}
 	}
 
 	return ""
+}
+
+// isSubtitleNameSeparator 报告同名变体允许的分隔符。刻意不含 '-'/'_'：
+// "movie-trailer.srt" 与 "movie_zh.srt" 无法可靠区分，宁可漏配也不要把
+// 另一部影片的字幕挂上来。
+func isSubtitleNameSeparator(c byte) bool {
+	switch c {
+	case '.', ' ', '[', '(':
+		return true
+	}
+	return false
+}
+
+// subtitleExtensionPriority 返回文件名命中的字幕扩展名在优先级表中的下标；
+// 未命中返回 -1。中文变体排在普通 ".srt" 之前，与精确匹配步骤保持一致。
+func subtitleExtensionPriority(name string) int {
+	for i, ext := range subtitleExtensions {
+		if strings.HasSuffix(name, ext) {
+			return i
+		}
+	}
+	return -1
 }
 
 func isRegularFile(path string) bool {
@@ -84,7 +130,22 @@ func isRegularFile(path string) bool {
 	return err == nil && !st.IsDir() && st.Size() > 0
 }
 
-// ExtractEmbeddedSubtitle 尝试从媒体文件中提取最佳内嵌文本字幕并保存至临时缓存。
+// errNoEmbeddedSubtitle 表示探测确认文件里没有字幕轨（不是探测失败）。
+var errNoEmbeddedSubtitle = errors.New("文件没有内嵌字幕")
+
+// embeddedSubtitleDir 返回内嵌字幕缓存目录。
+//
+// 优先放到应用数据目录（私有、随用户配置持久、权限 0700）；拿不到时退回
+// 系统临时目录。旧实现固定写 os.TempDir() 下的可预测路径，多用户机器上
+// 他人可以预置同名符号链接/文件。
+func embeddedSubtitleDir() string {
+	if dir, err := DataDir(); err == nil {
+		return filepath.Join(dir, "embedded-subs")
+	}
+	return filepath.Join(os.TempDir(), "anydlna_embedded_subs")
+}
+
+// ExtractEmbeddedSubtitle 尝试从媒体文件中提取最佳内嵌文本字幕并保存至缓存。
 // 优先选择中文字幕（按语言代码 chi/zho/chs/cht 或标题标识匹配）；
 // 无中文时降级选用首路字幕；若无内嵌字幕或提取失败则返回空串与错误。
 func ExtractEmbeddedSubtitle(ctx context.Context, videoPath string) (string, error) {
@@ -102,17 +163,22 @@ func ExtractEmbeddedSubtitle(ctx context.Context, videoPath string) (string, err
 		return "", errors.New("缺少 ffmpeg 工具")
 	}
 
-	cacheDir := filepath.Join(os.TempDir(), "anydlna_embedded_subs")
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+	cacheDir := embeddedSubtitleDir()
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		return "", err
 	}
 
-	bestMap := "0:s:0"
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	if m := findBestSubtitleMap(probeCtx, ffmpegPath, videoPath); m != "" {
-		bestMap = m
-	}
+	bestMap, sawStreams := findBestSubtitleMap(probeCtx, ffmpegPath, videoPath)
 	cancel()
+	if sawStreams && bestMap == "" {
+		// 探测明确列出了流、但没有字幕轨：不要再跑一次注定失败的提取。
+		return "", errNoEmbeddedSubtitle
+	}
+	if bestMap == "" {
+		// 探测没跑出结果（超大文件/超时）：保留旧行为，尝试首路字幕。
+		bestMap = "0:s:0"
+	}
 
 	// 结合路径、大小、修改时间与字幕流映射计算哈希，避免重复提取
 	key := fmt.Sprintf("%s|%d|%d|%s", videoPath, st.Size(), st.ModTime().UnixNano(), bestMap)
@@ -123,30 +189,48 @@ func ExtractEmbeddedSubtitle(ctx context.Context, videoPath string) (string, err
 		return destPath, nil
 	}
 
-	cmd := exec.CommandContext(ctx, ffmpegPath,
+	// 先写同目录临时文件、成功后再 rename：并发提取同一视频时各写各的，
+	// 读者只会看到完整 SRT，不会命中「size>0 但内容只有一半」的缓存。
+	tmp, err := os.CreateTemp(cacheDir, ".sub-*.srt")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	extractCtx, cancelExtract := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelExtract()
+	cmd := exec.CommandContext(extractCtx, ffmpegPath,
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-i", videoPath,
 		"-map", bestMap,
 		"-c:s", "srt",
-		destPath,
+		tmpPath,
 	)
 	if err := cmd.Run(); err != nil {
-		_ = os.Remove(destPath)
 		return "", err
 	}
-
-	if fi, err := os.Stat(destPath); err == nil && fi.Size() > 0 {
-		return destPath, nil
+	if fi, err := os.Stat(tmpPath); err != nil || fi.Size() == 0 {
+		return "", errors.New("提取字幕为空")
 	}
-	_ = os.Remove(destPath)
-	return "", errors.New("提取字幕为空")
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return "", err
+	}
+	return destPath, nil
 }
 
-// findBestSubtitleMap 解析 ffmpeg -i 的流元数据输出，寻找最适合的中文字幕流（0:s:N）。
-func findBestSubtitleMap(ctx context.Context, ffmpegPath, videoPath string) string {
+// findBestSubtitleMap 解析 ffmpeg -i 的流元数据输出，寻找最适合的中文字幕流
+// （0:s:N）。第二个返回值表示输出里是否包含任何流：false 说明探测没跑出
+// 结果（超时/文件异常），调用方不能据此判定「没有字幕」。
+func findBestSubtitleMap(ctx context.Context, ffmpegPath, videoPath string) (string, bool) {
 	cmd := exec.CommandContext(ctx, ffmpegPath, "-hide_banner", "-i", videoPath)
 	out, _ := cmd.CombinedOutput()
-	return findBestSubtitleMapFromOutput(string(out))
+	text := string(out)
+	return findBestSubtitleMapFromOutput(text), strings.Contains(text, "Stream #")
 }
 
 // findBestSubtitleMapFromOutput 从 ffmpeg 文本输出中识别字幕轨，优先命中中文，无中文降级首路字幕。
