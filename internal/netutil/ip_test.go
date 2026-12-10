@@ -70,6 +70,115 @@ func TestLANIPFor(t *testing.T) {
 	}
 }
 
+// TestIsTunnelLikeIP 隧道/代理虚拟网段判定：这些地址不能下发给电视。
+func TestIsTunnelLikeIP(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"198.18.0.1", true}, // Clash/Surge fake-IP
+		{"198.19.255.255", true},
+		{"198.20.0.1", false},  // 不在 198.18/15
+		{"100.64.0.1", true},   // CGNAT
+		{"100.100.1.1", true},  // Tailscale 常用
+		{"100.128.0.1", false}, // 不在 100.64/10
+		{"192.168.1.10", false},
+		{"8.8.8.8", false},
+	}
+	for _, c := range cases {
+		if got := isTunnelLikeIP(net.ParseIP(c.ip)); got != c.want {
+			t.Errorf("isTunnelLikeIP(%s) = %v，期望 %v", c.ip, got, c.want)
+		}
+	}
+}
+
+// TestIsVirtualInterface 虚拟网卡命名识别（仅影响排序，不排除）。
+func TestIsVirtualInterface(t *testing.T) {
+	for _, name := range []string{"utun3", "tun0", "wg0", "tailscale0", "docker0", "veth12a", "br-abc", "vmnet8", "vboxnet0"} {
+		if !isVirtualInterface(name) {
+			t.Errorf("%s 应识别为虚拟网卡", name)
+		}
+	}
+	for _, name := range []string{"en0", "eth0", "wlan0", "en1"} {
+		if isVirtualInterface(name) {
+			t.Errorf("%s 不应识别为虚拟网卡", name)
+		}
+	}
+}
+
+// TestLANIPCandidateScore 排序优先级：私有 > 公网、非隧道 > 隧道、物理 > 虚拟。
+func TestLANIPCandidateScore(t *testing.T) {
+	privatePhysical := lanIPCandidateScore(net.ParseIP("192.168.1.10"), "en0")
+	privateVirtual := lanIPCandidateScore(net.ParseIP("192.168.1.10"), "docker0")
+	tunnel := lanIPCandidateScore(net.ParseIP("198.18.0.1"), "en0")
+	public := lanIPCandidateScore(net.ParseIP("8.8.8.8"), "en0")
+
+	if privatePhysical != 0 {
+		t.Errorf("私有物理地址应得 0 分，实得 %d", privatePhysical)
+	}
+	// 198.18/15 这类 fake-IP 永远不可达，排在公网地址之后也属预期；
+	// 关键是它必须排在私有物理/虚拟地址之后。
+	if !(privatePhysical < privateVirtual && privateVirtual < public && public < tunnel) {
+		t.Errorf("排序不符合预期: privatePhysical=%d privateVirtual=%d public=%d tunnel=%d",
+			privatePhysical, privateVirtual, public, tunnel)
+	}
+}
+
+// TestIsUsableLANIP 可用性判定：排除回环/未指定/链路本地/IPv6。
+func TestIsUsableLANIP(t *testing.T) {
+	for _, ip := range []string{"192.168.1.10", "10.0.0.2", "100.64.0.1"} {
+		if !isUsableLANIP(net.ParseIP(ip)) {
+			t.Errorf("%s 应判定为可用", ip)
+		}
+	}
+	for _, ip := range []string{"127.0.0.1", "0.0.0.0", "169.254.1.1", "::1"} {
+		if isUsableLANIP(net.ParseIP(ip)) {
+			t.Errorf("%s 不应判定为可用", ip)
+		}
+	}
+}
+
+// TestUsableDefaultRouteIP 默认路由出口地址的可用性：隧道网段必须拒绝，
+// 交由 fallbackLANIP 改选物理网卡。
+func TestUsableDefaultRouteIP(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"192.168.1.10", true},
+		{"10.0.0.2", true},
+		{"198.18.0.1", false},
+		{"100.100.1.1", false},
+		{"127.0.0.1", false},
+		{"169.254.1.1", false},
+	}
+	for _, c := range cases {
+		if got := usableDefaultRouteIP(net.ParseIP(c.ip)); got != c.want {
+			t.Errorf("usableDefaultRouteIP(%s) = %v，期望 %v", c.ip, got, c.want)
+		}
+	}
+}
+
+// TestPickBestLANIP 多网卡候选必须按「私有物理 > 私有虚拟 > 公网 > 隧道」排序，
+// 而不是按枚举顺序返回第一项。
+func TestPickBestLANIP(t *testing.T) {
+	got := pickBestLANIP([]lanIPCandidate{
+		{ip: net.ParseIP("198.18.0.1"), iface: "utun3"},
+		{ip: net.ParseIP("172.17.0.1"), iface: "docker0"},
+		{ip: net.ParseIP("192.168.1.10"), iface: "en0"},
+		{ip: net.ParseIP("203.0.113.9"), iface: "en1"},
+	})
+	if got != "192.168.1.10" {
+		t.Fatalf("应选择私有物理地址，实得 %q", got)
+	}
+	if got := pickBestLANIP([]lanIPCandidate{{ip: net.ParseIP("198.18.0.1"), iface: "utun3"}}); got != "198.18.0.1" {
+		t.Errorf("仅有隧道地址时应作为最后兜底返回，实得 %q", got)
+	}
+	if got := pickBestLANIP(nil); got != "" {
+		t.Errorf("空候选应返回空串，实得 %q", got)
+	}
+}
+
 // TestFallbackLANIP 校验网卡枚举回退逻辑。
 func TestFallbackLANIP(t *testing.T) {
 	ip, err := fallbackLANIP()
