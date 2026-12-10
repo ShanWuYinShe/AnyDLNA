@@ -205,7 +205,11 @@ func parseSSDPHeaders(data []byte) (kind string, headers map[string]string) {
 		if idx <= 0 {
 			continue
 		}
-		headers[strings.ToUpper(strings.TrimSpace(line[:idx]))] = strings.TrimSpace(line[idx+1:])
+		key := strings.ToUpper(strings.TrimSpace(line[:idx]))
+		if key == "" {
+			continue // 只有空白的头字段名（如 " : value"），忽略
+		}
+		headers[key] = strings.TrimSpace(line[idx+1:])
 	}
 	return kind, headers
 }
