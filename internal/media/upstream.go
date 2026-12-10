@@ -223,17 +223,21 @@ type Upstream struct {
 	audioCodec string
 	height     int
 
-	mu     sync.Mutex
-	cond   *sync.Cond
-	size   int64 // 上游总长度；-1 表示未知（不支持 Range 的回退模式）
-	ranged bool
-	file   *os.File
-	have   []bool // 按 chunkSize 切分的位图（仅 Range 模式）
-	filled int64  // 非 Range 模式下已顺序填充的字节数
-	fetch  map[int64]bool
-	wants  map[int64]time.Time // 分片→最近请求时间，调度优先用
-	fatal  error
-	closed bool
+	mu sync.Mutex
+	// changed 在数据/状态变化时关闭并替换：关闭 channel 能唤醒全部等待者，
+	// 且不存在「Broadcast 早于 Wait」的丢失唤醒。旧的 cond 方案为了同时
+	// 等待 ctx，不得不在另一个 goroutine 里 Wait，客户端断开时存在永久
+	// 阻塞窗口（读协程与 HTTP handler 一起泄漏）。
+	changed chan struct{}
+	size    int64 // 上游总长度；-1 表示未知（不支持 Range 的回退模式）
+	ranged  bool
+	file    *os.File
+	have    []bool // 按 chunkSize 切分的位图（仅 Range 模式）
+	filled  int64  // 非 Range 模式下已顺序填充的字节数
+	fetch   map[int64]bool
+	wants   map[int64]time.Time // 分片→最近请求时间，调度优先用
+	fatal   error
+	closed  bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -263,7 +267,7 @@ func newUpstreamOnce(rawURL string, opts Options, headers map[string]string) (*U
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	up := &Upstream{url: rawURL, client: client, headers: normalizeUpstreamHeaders(headers), ctx: ctx, cancel: cancel}
-	up.cond = sync.NewCond(&up.mu)
+	up.changed = make(chan struct{})
 	// 探测重试：googlevideo 会瞬时拒绝（403/超时），同一直链小退避重试，
 	// 恢复通常只要 1-2 秒；比直接换新直链（重新走一次 yt-dlp，十几秒）便宜得多。
 	var serr error
@@ -434,7 +438,7 @@ func (up *Upstream) WarmHead(n int64) {
 }
 
 // ensureLocked 保证 [start, end) 可读，必要时拉起 worker 并阻塞等待。
-// 调用方须持有 up.mu；等待期间释放锁，靠 cond 唤醒。
+// 调用方须持有 up.mu；等待期间释放锁，靠 up.changed 唤醒。
 // ctx 用于客户端断开时提前返回。
 func (up *Upstream) ensureLocked(ctx context.Context, start, end int64) error {
 	for {
@@ -473,25 +477,36 @@ func (up *Upstream) ensureLocked(ctx context.Context, start, end int64) error {
 			return nil
 		}
 		up.kickWorkersLocked()
-		// 等待数据或关闭：cond 等待与 ctx 取消二选一。
-		waitDone := make(chan struct{})
-		go func() {
-			up.mu.Lock()
-			up.cond.Wait()
-			up.mu.Unlock()
-			close(waitDone)
-		}()
+		// 在持锁时取出变更信号通道，然后解锁等待：解锁之后任何数据/状态
+		// 变化都会关闭该通道，不存在「变化发生在检查之后、Wait 之前」的
+		// 丢失唤醒。ctx 取消与通道变化二选一，无需额外 goroutine。
+		changed := up.changedLocked()
 		up.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			up.cond.Broadcast()
-			<-waitDone
 			up.mu.Lock()
 			return ctx.Err()
-		case <-waitDone:
+		case <-changed:
 			up.mu.Lock()
 		}
 	}
+}
+
+// changedLocked 返回当前变更信号通道（首次使用时初始化）；调用方须持有 up.mu。
+func (up *Upstream) changedLocked() chan struct{} {
+	if up.changed == nil {
+		up.changed = make(chan struct{})
+	}
+	return up.changed
+}
+
+// notifyLocked 唤醒所有等待数据的读者；调用方须持有 up.mu。
+// 关闭旧通道并换新通道是「广播」语义：关闭后所有等待者都会立即返回。
+func (up *Upstream) notifyLocked() {
+	if up.changed != nil {
+		close(up.changed)
+	}
+	up.changed = make(chan struct{})
 }
 
 // wantTTL 是需求位置的保鲜期：超过它未再被请求的区域视为读者已离开。
@@ -630,7 +645,7 @@ func (up *Upstream) fetchChunk(idx int64) {
 	defer func() {
 		up.mu.Lock()
 		delete(up.fetch, idx)
-		up.cond.Broadcast()
+		up.notifyLocked()
 		up.mu.Unlock()
 	}()
 	up.mu.Lock()
@@ -921,9 +936,11 @@ func (up *Upstream) Close() error {
 		return nil
 	}
 	up.closed = true
+	// 持锁置 closed + 广播：等待中的读者被唤醒后一定会重新检查 closed，
+	// 不会错过关闭事件。
+	up.notifyLocked()
 	up.mu.Unlock()
 	up.cancel()
-	up.cond.Broadcast()
 	var err error
 	if up.file != nil {
 		name := up.file.Name()

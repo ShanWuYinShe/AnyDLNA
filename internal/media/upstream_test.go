@@ -502,3 +502,81 @@ func TestUpstreamFetchChunkFallbackToVariant(t *testing.T) {
 		t.Fatalf("切换候选节点后拉取数据不一致")
 	}
 }
+
+// TestUpstreamNotifyWakesAllWaiters 关闭变更通道应唤醒全部等待者，且换上的
+// 新通道必须处于未关闭状态（否则后续等待会立刻返回、退化成忙等）。
+func TestUpstreamNotifyWakesAllWaiters(t *testing.T) {
+	up := &Upstream{}
+	up.mu.Lock()
+	first := up.changedLocked()
+	up.mu.Unlock()
+
+	const waiters = 3
+	done := make(chan struct{}, waiters)
+	for i := 0; i < waiters; i++ {
+		go func() {
+			<-first
+			done <- struct{}{}
+		}()
+	}
+	up.mu.Lock()
+	up.notifyLocked()
+	up.mu.Unlock()
+
+	for i := 0; i < waiters; i++ {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatalf("notifyLocked 未唤醒全部等待者（%d/%d）", i+1, waiters)
+		}
+	}
+	up.mu.Lock()
+	next := up.changedLocked()
+	up.mu.Unlock()
+	select {
+	case <-next:
+		t.Fatal("notifyLocked 后的新通道不应已关闭")
+	default:
+	}
+}
+
+// TestUpstreamCloseUnblocksReader Close 必须唤醒阻塞在数据等待上的读协程。
+//
+// 回归背景：旧实现用 cond + 额外 goroutine 等待，客户端断开/关闭时存在
+// 「Broadcast 早于 Wait」的窗口，读协程与 HTTP handler 可能永久阻塞。
+func TestUpstreamCloseUnblocksReader(t *testing.T) {
+	const payloadSize = upstreamChunkSize * 4
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", payloadSize))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte{0})
+			return
+		}
+		// 探测之后的正式分片请求：卡住不返回，模拟挂死的上游。
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	up, err := NewUpstream(srv.URL, Options{ProxyMode: ProxyModeNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		up.ServeHTTP(rec, req)
+		close(done)
+	}()
+
+	time.Sleep(100 * time.Millisecond) // 让读协程进入数据等待
+	_ = up.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close 后读协程未退出（可能仍阻塞在等待上）")
+	}
+}
