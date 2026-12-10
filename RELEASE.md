@@ -11,14 +11,14 @@
 
 ## GitHub Release（自动）
 
-由 `.github/workflows/release.yml` 实现，macOS arm64 runner 上完成「构建 → 校验版本与 tag 一致 → zip → 创建 Release 并上传产物」：
+由 `.github/workflows/release.yml` 实现，macOS arm64 runner 上完成「校验同 commit CI 为绿 → 构建 → 校验版本与 tag 一致 → zip → 创建/更新 Release 并上传产物」：
 
 1. 常规触发：推送 `v*` tag（`git push origin v1.3.0`，tag 纪律见 git-workflow：逐个推、推完确认 CI）。
 2. 补发触发：Actions 页手动运行 Release workflow，填入已有 tag 名（用于「tag 已推、workflow 后加」的历史版本补发，不动 tag 本身）。
 3. Release notes 由 GitHub 按 tag 间的 PR 自动生成（`--generate-notes`）。
 4. 产物命名：`AnyDLNA-<tag>-macos-arm64.zip`（`ditto -c -k --keepParent` 保留 .app 目录结构）。
 
-测试与交叉编译由 CI workflow（`ci.yml`，tag 推送同样触发）在同 commit 上负责，Release workflow 不重复跑。
+测试与交叉编译由 CI workflow（`ci.yml`，tag 推送同样触发）在同 commit 上负责，Release workflow 不重复跑；但发布前会等待同 commit 的 `ci.yml` push run 结束并要求 success，CI 红灯时构建直接失败。仅「补发历史 tag」场景可在手动触发时勾选 `skip_ci_gate` 跳过该校验（历史 tag 可能已没有保留的 CI run）。
 
 ## 版本号：wails.json 为单一来源
 
@@ -27,7 +27,7 @@
   1. 把 `productVersion` 更新为目标版本（语义化版本，如 `1.2.0`）并提交；
   2. 代码合并进 main 后，在**同一 commit** 上打 tag：`git tag v1.2.0`；
   3. tag 的 `X.Y.Z` 必须与 `productVersion` 完全一致——两者不一致时，以 `productVersion` 为准修正 tag 或版本号，再进入构建。
-  4. 推送 tag 触发 Release workflow 自动构建并发布 GitHub Release；CI 同 commit 校验（测试 + 三平台交叉编译）必须全绿。
+  4. 推送 tag 触发 Release workflow 自动构建并发布 GitHub Release；workflow 会等待 CI 同 commit 校验（测试 + darwin-arm64/amd64、windows-amd64、linux-amd64 交叉编译）成功后才构建。
 - tag 之后 `productVersion` 又有新提交的，属于未发布内容，不打 tag、不发布。
 
 ## 发布步骤

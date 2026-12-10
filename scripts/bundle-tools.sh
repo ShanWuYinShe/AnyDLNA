@@ -71,6 +71,7 @@ fetch_big() {
 	# 实测混写后尺寸碰巧正确、内容损坏（unzip 中段报错），必须隔离。
 	tag="$$"
 	n=8; seg=$(( (size + n - 1) / n )); i=0
+	pids=""
 	while [ "$i" -lt "$n" ]; do
 		start=$(( i * seg )); end=$(( start + seg - 1 ))
 		[ "$end" -ge "$size" ] && end=$(( size - 1 ))
@@ -86,9 +87,20 @@ fetch_big() {
 			done
 			exit 1
 		) &
+		pids="$pids $!"
 		i=$(( i + 1 ))
 	done
-	wait
+	# POSIX sh 的裸 wait 返回最后一个子进程状态，任一分段失败会被吞掉；
+	# 逐个 wait 才能在下一次发布前就暴露下载失败，而不是等 zip 校验误导排查。
+	fail=0
+	for pid in $pids; do
+		wait "$pid" || fail=1
+	done
+	if [ "$fail" -ne 0 ]; then
+		rm -f "$out".part"$tag".*
+		echo "分段下载失败（已清理临时分片）: $url" >&2
+		exit 1
+	fi
 	i=0; : > "$out"
 	while [ "$i" -lt "$n" ]; do
 		cat "$out.part$tag.$i" >> "$out"; rm -f "$out.part$tag.$i"; i=$(( i + 1 ))
@@ -116,10 +128,6 @@ fi
 # 此处会校验失败，需重新核对并更新。
 FFMPEG_URL="${FFMPEG_URL:-https://www.osxexperts.net/ffmpeg9arm.zip}"
 FFMPEG_SHA256="${FFMPEG_SHA256:-d0c06c5c68ce48af3143b262f7a9118a7c9f67de1e237fcc24ffb14df9c67af9}"
-# cached_zip <file>：缓存包完好时跳过下载。
-cached_zip() {
-	[ -f "$1" ] && unzip -t -q "$1" >/dev/null 2>&1
-}
 if [ ! -x "$TOOLS/ffmpeg" ]; then
 	echo "-- ffmpeg ($ARCH) $FFMPEG_URL"
 	fetch_big "$FFMPEG_URL" ffmpeg.zip
@@ -128,7 +136,12 @@ if [ ! -x "$TOOLS/ffmpeg" ]; then
 	cp ffmpeg-ex/ffmpeg "$TOOLS/ffmpeg"
 	chmod +x "$TOOLS/ffmpeg"
 fi
-"$TOOLS/ffmpeg" -version 2>/dev/null | head -n 1
+ffmpeg_ver="$("$TOOLS/ffmpeg" -version 2>/dev/null | head -n 1)"
+if [ -z "$ffmpeg_ver" ]; then
+	echo "ffmpeg 不可运行: $TOOLS/ffmpeg" >&2
+	exit 1
+fi
+echo "$ffmpeg_ver"
 
 # ---- qjs：quickjs 源码构建（仅 libSystem 依赖，约 1MB，解 JS challenge 用） ----
 if [ ! -x "$TOOLS/qjs" ]; then
@@ -142,7 +155,12 @@ if [ ! -x "$TOOLS/qjs" ]; then
 	cp "quickjs-${QUICKJS_VERSION}/qjs" "$TOOLS/qjs"
 	chmod +x "$TOOLS/qjs"
 fi
-"$TOOLS/qjs" --help 2>&1 | head -n 1
+qjs_out="$("$TOOLS/qjs" --help 2>&1 | head -n 1)"
+if [ -z "$qjs_out" ]; then
+	echo "qjs 不可运行: $TOOLS/qjs" >&2
+	exit 1
+fi
+echo "$qjs_out"
 
 # 迁移清理：ffprobe 已被 Go 原生探测替代，旧包残留的删掉（省 51MB）。
 rm -f "$TOOLS/ffprobe"
