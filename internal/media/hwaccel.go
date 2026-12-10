@@ -15,10 +15,18 @@ type VideoEncoderConfig struct {
 	ProbeArgs []string // 用于快速测试编码器是否能在本机硬件上正常初始化的最小测试参数
 }
 
+const cpuEncoderName = "libx264"
+
+// hwAccelNegativeTTL 是「未探测到硬件编码器」的负缓存有效期。用户可能
+// 之后才安装/解锁 ffmpeg 或接入 eGPU，永久缓存会让应用一直用软编。
+var hwAccelNegativeTTL = 10 * time.Minute
+
 var (
 	hwMu            sync.Mutex
+	hwProbeMu       sync.Mutex // 串行化真实探测，探测期间不持有 hwMu
 	cachedEncoder   *VideoEncoderConfig
 	encoderSelected bool
+	encoderProbedAt time.Time
 
 	// customEncoderProber 供单测注入 mock 探测逻辑；为 nil 时执行真实的 probeEncoderCmd
 	customEncoderProber func(ctx context.Context, ffmpegPath string, cfg *VideoEncoderConfig) bool
@@ -30,6 +38,7 @@ func ResetHardwareEncoderCache() {
 	defer hwMu.Unlock()
 	cachedEncoder = nil
 	encoderSelected = false
+	encoderProbedAt = time.Time{}
 }
 
 // SetCustomEncoderProber 设置自定义编码器探测器（供单测使用）。
@@ -39,12 +48,13 @@ func SetCustomEncoderProber(prober func(ctx context.Context, ffmpegPath string, 
 	customEncoderProber = prober
 	cachedEncoder = nil
 	encoderSelected = false
+	encoderProbedAt = time.Time{}
 }
 
 // DefaultCPUEncoderConfig 返回通用的 CPU 软编配置（libx264），在没有硬件加速或自检失败时兜底。
 func DefaultCPUEncoderConfig() *VideoEncoderConfig {
 	return &VideoEncoderConfig{
-		Name: "libx264",
+		Name: cpuEncoderName,
 		Args: []string{
 			"-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
 			"-maxrate", "4M", "-bufsize", "8M",
@@ -182,43 +192,75 @@ func probeEncoderCmd(ctx context.Context, ffmpegPath string, cfg *VideoEncoderCo
 // SelectVideoEncoder 探测并返回最适合当前系统的视频编码器配置。
 // 检测结果在进程生命周期内缓存，避免每次投屏重复探测引起延迟。
 func SelectVideoEncoder(goos string) *VideoEncoderConfig {
-	hwMu.Lock()
-	defer hwMu.Unlock()
-
-	if encoderSelected {
-		return cachedEncoder
+	if enc := cachedVideoEncoder(); enc != nil {
+		return enc
 	}
 
-	ffmpegPath, ok := ResolveTool("ffmpeg")
-	if !ok && customEncoderProber == nil {
-		cachedEncoder = DefaultCPUEncoderConfig()
-		encoderSelected = true
+	// 探测会拉起 ffmpeg（每个候选一次），不能持 hwMu：否则并发的日志/
+	// 状态读取会被阻塞，探测内部的回调再访问 hwMu 还会死锁。
+	hwProbeMu.Lock()
+	defer hwProbeMu.Unlock()
+
+	// 等锁期间可能已被其它 goroutine 探好。
+	if enc := cachedVideoEncoder(); enc != nil {
+		return enc
+	}
+	enc := probeVideoEncoder(goos)
+
+	hwMu.Lock()
+	cachedEncoder = enc
+	encoderSelected = true
+	encoderProbedAt = time.Now()
+	hwMu.Unlock()
+	return enc
+}
+
+// cachedVideoEncoder 返回仍有效的缓存：硬件编码器选中后永久有效；CPU
+// 兜底只在负缓存 TTL 内有效，过期后重新探测。
+func cachedVideoEncoder() *VideoEncoderConfig {
+	hwMu.Lock()
+	defer hwMu.Unlock()
+	if !encoderSelected {
+		return nil
+	}
+	if cachedEncoder != nil && cachedEncoder.Name != cpuEncoderName {
 		return cachedEncoder
+	}
+	if time.Since(encoderProbedAt) < hwAccelNegativeTTL {
+		return cachedEncoder
+	}
+	return nil
+}
+
+// probeVideoEncoder 依次探测候选硬件编码器；调用方须持有 hwProbeMu。
+func probeVideoEncoder(goos string) *VideoEncoderConfig {
+	hwMu.Lock()
+	prober := customEncoderProber
+	hwMu.Unlock()
+
+	ffmpegPath, ok := ResolveTool("ffmpeg")
+	if !ok && prober == nil {
+		Diagf("未找到 ffmpeg，暂用 CPU 软件编码 (%s)", cpuEncoderName)
+		return DefaultCPUEncoderConfig()
 	}
 
 	candidates := GetCandidateEncodersForOS(goos)
 	ctx := context.Background()
-
 	for _, cand := range candidates {
 		var passed bool
-		if customEncoderProber != nil {
-			passed = customEncoderProber(ctx, ffmpegPath, cand)
+		if prober != nil {
+			passed = prober(ctx, ffmpegPath, cand)
 		} else {
 			passed = probeEncoderCmd(ctx, ffmpegPath, cand)
 		}
-
 		if passed {
 			Diagf("启用硬件加速转码: %s", cand.Name)
-			cachedEncoder = cand
-			encoderSelected = true
-			return cachedEncoder
+			return cand
 		}
 	}
 
-	Diagf("未检测到可用硬件加速编码器，回退至 CPU 软件编码 (libx264)")
-	cachedEncoder = DefaultCPUEncoderConfig()
-	encoderSelected = true
-	return cachedEncoder
+	Diagf("未检测到可用硬件加速编码器，回退至 CPU 软件编码 (%s)", cpuEncoderName)
+	return DefaultCPUEncoderConfig()
 }
 
 // GetVideoEncoderArgs 返回当前最佳视频编码参数列表（硬件加速优先，安全降级软解软编）。

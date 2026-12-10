@@ -3,6 +3,7 @@ package media
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 func TestGetCandidateEncodersForOS(t *testing.T) {
@@ -81,6 +82,80 @@ func TestSelectVideoEncoderWithMock(t *testing.T) {
 	enc = SelectVideoEncoder("darwin")
 	if enc.Name != "h264_videotoolbox" {
 		t.Errorf("Darwin 预期选择 h264_videotoolbox, 实际得到: %s", enc.Name)
+	}
+}
+
+// TestSelectVideoEncoderCachesPositive 硬件编码器一旦探测成功应长期复用，
+// 不能每次起流都重新拉起 ffmpeg 探测。
+func TestSelectVideoEncoderCachesPositive(t *testing.T) {
+	ResetHardwareEncoderCache()
+	defer SetCustomEncoderProber(nil)
+	defer ResetHardwareEncoderCache()
+
+	calls := 0
+	SetCustomEncoderProber(func(ctx context.Context, ffmpegPath string, cfg *VideoEncoderConfig) bool {
+		calls++
+		return true
+	})
+	first := SelectVideoEncoder("darwin")
+	second := SelectVideoEncoder("darwin")
+	if calls != 1 {
+		t.Fatalf("硬件编码器应缓存，探测次数 = %d，期望 1", calls)
+	}
+	if first == nil || first.Name != "h264_videotoolbox" || second == nil || second.Name != "h264_videotoolbox" {
+		t.Fatalf("选择结果不符: first=%+v second=%+v", first, second)
+	}
+}
+
+// TestSelectVideoEncoderRetriesNegative CPU 兜底只应缓存一个 TTL：用户后装
+// ffmpeg / 接入 eGPU 后应能重新探测到硬件编码器。
+func TestSelectVideoEncoderRetriesNegative(t *testing.T) {
+	oldTTL := hwAccelNegativeTTL
+	hwAccelNegativeTTL = 0
+	defer func() {
+		hwAccelNegativeTTL = oldTTL
+		ResetHardwareEncoderCache()
+		SetCustomEncoderProber(nil)
+	}()
+
+	calls := 0
+	pass := false
+	SetCustomEncoderProber(func(ctx context.Context, ffmpegPath string, cfg *VideoEncoderConfig) bool {
+		calls++
+		return pass
+	})
+	if enc := SelectVideoEncoder("darwin"); enc == nil || enc.Name != cpuEncoderName {
+		t.Fatalf("首次探测失败应回退 CPU，实得 %+v", enc)
+	}
+	pass = true
+	if enc := SelectVideoEncoder("darwin"); enc == nil || enc.Name != "h264_videotoolbox" {
+		t.Fatalf("负缓存过期后应重新探测到硬件编码器，实得 %+v", enc)
+	}
+	if calls != 2 {
+		t.Fatalf("探测次数 = %d，期望 2（负缓存过期后重试）", calls)
+	}
+}
+
+// TestSelectVideoEncoderProbeWithoutHardwareLock 探测期间不能持有 hwMu：
+// 旧实现持锁调用探测回调，回调里访问 hwMu 会死锁。
+func TestSelectVideoEncoderProbeWithoutHardwareLock(t *testing.T) {
+	ResetHardwareEncoderCache()
+	defer SetCustomEncoderProber(nil)
+	defer ResetHardwareEncoderCache()
+
+	SetCustomEncoderProber(func(ctx context.Context, ffmpegPath string, cfg *VideoEncoderConfig) bool {
+		ResetHardwareEncoderCache() // 需要 hwMu；旧实现此处死锁
+		return true
+	})
+	done := make(chan struct{})
+	go func() {
+		_ = SelectVideoEncoder("darwin")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("探测期间持有 hwMu，导致 ResetHardwareEncoderCache 死锁")
 	}
 }
 
