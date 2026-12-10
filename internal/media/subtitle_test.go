@@ -4,6 +4,7 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unicode/utf8"
 )
@@ -56,7 +57,55 @@ func TestFindExternalSubtitle(t *testing.T) {
 	}
 }
 
+func TestFindExternalSubtitleIgnoresPrefixSiblings(t *testing.T) {
+	dir := t.TempDir()
+	video := filepath.Join(dir, "movie.mp4")
+	if err := os.WriteFile(video, []byte("fake-video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 这些是「另一部影片/花絮」，不是同名变体字幕。
+	for _, name := range []string{"movie2.srt", "movie-trailer.srt", "movie_x.srt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := FindExternalSubtitle(video); got != "" {
+		t.Fatalf("不应把前缀兄弟文件当成字幕，实得 %q", got)
+	}
+
+	// 合法分隔符 + 中文变体优先于英文。
+	zh := filepath.Join(dir, "movie.zh.srt")
+	en := filepath.Join(dir, "movie.en.srt")
+	if err := os.WriteFile(zh, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(en, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := FindExternalSubtitle(video); got != zh {
+		t.Fatalf("应优先命中中文字幕 %q，实得 %q", zh, got)
+	}
+}
+
+// TestEmbeddedSubtitleDirUsesAppData 内嵌字幕缓存应落在应用数据目录下
+// （而不是多用户共享、可预测的 /tmp 路径）。
+func TestEmbeddedSubtitleDirUsesAppData(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("HOME", dir)
+	got := embeddedSubtitleDir()
+	if !strings.HasPrefix(got, dir) {
+		t.Fatalf("缓存目录应在应用数据目录 %q 下，实得 %q", dir, got)
+	}
+	if !strings.HasSuffix(got, "embedded-subs") {
+		t.Fatalf("缓存目录名不符: %q", got)
+	}
+}
+
 func TestExtractEmbeddedSubtitle(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("HOME", dir)
 	ctx := t.Context()
 	// 1. 空路径应返回错误
 	if _, err := ExtractEmbeddedSubtitle(ctx, ""); err == nil {
