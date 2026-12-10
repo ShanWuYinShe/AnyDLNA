@@ -1,14 +1,48 @@
 package dlna
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/traditionalchinese"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
+
+// maxDLNAResponseSize 是设备描述与 SOAP 响应的读取上限。正常描述只有
+// 几 KB～几十 KB，1 MiB 足够；不设上限时，伪造的 SSDP 应答或异常固件可以
+// 在 10 秒超时内灌入数百 MB，解码时全部驻留内存。
+const maxDLNAResponseSize = 1 << 20
+
+// readLimitedBody 读取响应体并拒绝超过上限的内容（多读 1 字节用于判断超限，
+// 避免把超大响应完整读进内存）。
+func readLimitedBody(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxDLNAResponseSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxDLNAResponseSize {
+		return nil, fmt.Errorf("响应超过 %d 字节上限", maxDLNAResponseSize)
+	}
+	return data, nil
+}
+
+// descDocument 是设备描述文档中本应用关心的部分。
+type descDocument struct {
+	URLBase string       `xml:"URLBase"`
+	Devices []descDevice `xml:"device"`
+}
 
 // Describe 拉取并解析设备描述 XML，构造 Device。
 // location 为 SSDP 响应中的 LOCATION URL。
@@ -26,20 +60,34 @@ func Describe(ctx context.Context, client *http.Client, location string) (*Devic
 		return nil, fmt.Errorf("获取设备描述失败: HTTP %d", resp.StatusCode)
 	}
 
-	// 部分厂商的描述 XML 缺少编码声明甚至声明错误，优先信任 HTTP 头。
+	data, err := readLimitedBody(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("读取设备描述失败: %w", err)
+	}
 	base, err := url.Parse(location)
 	if err != nil {
 		return nil, err
 	}
 
-	var desc struct {
-		Devices []descDevice `xml:"device"`
-	}
-	if err := xml.NewDecoder(resp.Body).Decode(&desc); err != nil {
+	// 部分厂商的描述 XML 缺少编码声明甚至声明错误：按 XML 声明解码失败后，
+	// 再用 HTTP Content-Type 里的 charset 兜底重试。
+	desc, err := decodeDescription[descDocument](data, resp.Header.Get("Content-Type"))
+	if err != nil {
 		return nil, fmt.Errorf("解析设备描述失败: %w", err)
 	}
 	if len(desc.Devices) == 0 {
 		return nil, fmt.Errorf("设备描述中没有根设备")
+	}
+	// UPnP 规范允许用 URLBase 覆盖相对 URL 的基准地址（部分设备描述经过
+	// 代理或位于较深路径时会用它），不能只按 LOCATION 的目录解析。
+	if raw := strings.TrimSpace(desc.URLBase); raw != "" {
+		if u, perr := url.Parse(raw); perr == nil {
+			if u.IsAbs() {
+				base = u
+			} else if resolved := base.ResolveReference(u); resolved != nil {
+				base = resolved
+			}
+		}
 	}
 
 	dev := &Device{Location: location}
@@ -50,6 +98,95 @@ func Describe(ctx context.Context, client *http.Client, location string) (*Devic
 		return dev, nil // 不含 AVTransport 的设备（路由器等），由调用方过滤。
 	}
 	return dev, nil
+}
+
+// decodeDescription 解码设备描述：先按 XML 自身声明（Strict=false 容忍常见
+// 固件瑕疵），失败后再按 HTTP 头的 charset 转码重试。T 每次都用零值解码，
+// 避免第一次失败后的半成品字段污染重试结果。
+func decodeDescription[T any](data []byte, contentType string) (T, error) {
+	var zero T
+	decode := func(b []byte) (T, error) {
+		var v T
+		dec := xml.NewDecoder(bytes.NewReader(b))
+		dec.Strict = false
+		dec.CharsetReader = xmlCharsetReader
+		err := dec.Decode(&v)
+		return v, err
+	}
+	v, err := decode(data)
+	if err == nil {
+		return v, nil
+	}
+	if label := charsetFromContentType(contentType); label != "" {
+		if converted, cerr := decodeInCharset(data, label); cerr == nil {
+			if v2, derr := decode(converted); derr == nil {
+				return v2, nil
+			}
+		}
+	}
+	return zero, err
+}
+
+// charsetFromContentType 取出 HTTP Content-Type 的 charset 参数（小写）。
+func charsetFromContentType(contentType string) string {
+	if contentType == "" {
+		return ""
+	}
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(params["charset"]))
+}
+
+// charsetEncoding 返回给定编码名对应的 x/text 编码；UTF-8 系列返回 nil,true
+// 表示无需转换。
+func charsetEncoding(label string) (encoding.Encoding, bool) {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "", "utf-8", "utf8", "us-ascii", "ascii":
+		return nil, true
+	case "gbk", "gb2312", "gb18030", "x-gbk":
+		return simplifiedchinese.GB18030, true
+	case "big5", "big5-hkscs", "x-big5":
+		return traditionalchinese.Big5, true
+	case "windows-1252", "cp1252":
+		return charmap.Windows1252, true
+	case "iso-8859-1", "latin1":
+		return charmap.ISO8859_1, true
+	case "utf-16":
+		return unicode.UTF16(unicode.LittleEndian, unicode.UseBOM), true
+	case "utf-16le":
+		return unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM), true
+	case "utf-16be":
+		return unicode.UTF16(unicode.BigEndian, unicode.IgnoreBOM), true
+	default:
+		return nil, false
+	}
+}
+
+// xmlCharsetReader 供 encoding/xml 处理非 UTF-8 声明。
+func xmlCharsetReader(label string, input io.Reader) (io.Reader, error) {
+	enc, ok := charsetEncoding(label)
+	if !ok {
+		return nil, fmt.Errorf("不支持的 XML 编码 %q", label)
+	}
+	if enc == nil {
+		return input, nil
+	}
+	return enc.NewDecoder().Reader(input), nil
+}
+
+// decodeInCharset 按指定编码把整段字节转为 UTF-8。
+func decodeInCharset(data []byte, label string) ([]byte, error) {
+	enc, ok := charsetEncoding(label)
+	if !ok {
+		return nil, fmt.Errorf("不支持的编码 %q", label)
+	}
+	if enc == nil {
+		return data, nil
+	}
+	out, _, err := transform.Bytes(enc.NewDecoder(), data)
+	return out, err
 }
 
 // descDevice 递归描述设备节点；encoding/xml 按元素局部名匹配，可兼容各厂商命名空间。

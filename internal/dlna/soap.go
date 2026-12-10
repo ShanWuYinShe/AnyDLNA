@@ -51,7 +51,7 @@ func soapCall(ctx context.Context, client *http.Client, controlURL, serviceType,
 			continue
 		}
 
-		data, err := io.ReadAll(resp.Body)
+		data, err := readLimitedBody(resp.Body)
 		resp.Body.Close()
 		if err != nil {
 			lastErr = fmt.Errorf("SOAP %s 读取响应失败: %w", action, err)
