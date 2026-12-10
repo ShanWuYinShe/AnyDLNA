@@ -201,6 +201,45 @@ func TestUpstreamNoRangeFallback(t *testing.T) {
 	}
 }
 
+// TestUpstreamStatDoesNotDrainNonRangeBody 上游忽略 Range 返回 200 时，
+// 探测只允许读少量数据：旧实现用 io.Copy(io.Discard) 排空整个响应体，
+// 大文件会把「探测」变成全量下载（或在 20s 超时后失败）。
+func TestUpstreamStatDoesNotDrainNonRangeBody(t *testing.T) {
+	const total = 8 << 20
+	written := make(chan int64, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(total))
+		buf := make([]byte, 32<<10)
+		var n int64
+		for n < total {
+			c, err := w.Write(buf)
+			n += int64(c)
+			if err != nil {
+				break
+			}
+		}
+		written <- n
+	}))
+	defer srv.Close()
+
+	up, err := NewUpstream(srv.URL, Options{ProxyMode: ProxyModeNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	select {
+	case n := <-written:
+		if n >= total {
+			t.Fatalf("探测读完了整个 200 响应（%d 字节）", n)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("探测没有及时返回（可能仍在排空 200 响应）")
+	}
+	if up.ranged {
+		t.Fatal("应探测出不支持 Range")
+	}
+}
+
 // TestParseRange 覆盖常见与非法 Range。
 func TestParseRange(t *testing.T) {
 	for _, tc := range []struct {
