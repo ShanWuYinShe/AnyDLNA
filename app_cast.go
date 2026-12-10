@@ -295,7 +295,7 @@ func (a *App) CastURL(udn, rawURL, titleOverride string) (*CastStatus, error) {
 		rawURL, resolved.Title, resolved.DurationSec, resolved.IsLive, resolved.Extractor, len(urls))
 	plan := media.PlanForOnline(resolved.VideoCodec, resolved.AudioCodec, caps)
 	title := a.effectiveCastTitle(resolved.Title, titleOverride)
-	sessionID, err := srv.AddTranscodeURLWithHeaders(ctx, rawURL, title, resolved.IsLive, opts, plan, resolved.Extractor, urls, headers)
+	sessionID, err := srv.AddTranscodeURLWithCaps(ctx, rawURL, title, resolved.IsLive, opts, plan, resolved.Extractor, urls, headers, caps)
 	if err != nil {
 		media.Diagf("投屏失败 预热 会话=%s err=%v", sessionID, err)
 		return nil, err

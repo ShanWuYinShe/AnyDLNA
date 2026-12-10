@@ -793,6 +793,10 @@ func (t *Transcoder) effectivePlanLocked() Plan {
 		return t.plan
 	}
 	actual := PlanForOnline(vcodec, acodec, t.caps)
+	// 容器是投屏时按设备能力确定的决策，并且已经写进会话 MIME；重算只负责
+	// 选择编码策略（是否 copy / 转码）。若把 FMP4 会话改成 MPEG-TS，响应头
+	// 仍声明 video/mp4、码流却是 TS，电视端直接黑屏。
+	actual.Container = t.plan.Container
 	if actual.Mode != t.plan.Mode || actual.CopyVideo != t.plan.CopyVideo || actual.CopyAudio != t.plan.CopyAudio {
 		Diagf("按实际流重算输出方案: %s→%s 编码=%s/%s", t.plan.Mode, actual.Mode, vcodec, acodec)
 	}
