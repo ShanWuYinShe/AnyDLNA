@@ -160,8 +160,13 @@ func (s *StreamServer) AddTranscodeURLWithHeaders(ctx context.Context, url, titl
 // 时只能按零值保守处理——设备明明支持 HEVC/AC3 也会被重算成转码，或者把投屏
 // 时按设备选择的 FMP4 会话改回 MPEG-TS（响应头仍声明 video/mp4，设备黑屏）。
 func (s *StreamServer) AddTranscodeURLWithCaps(ctx context.Context, url, title string, isLive bool, opts Options, plan Plan, extractor string, urls []string, headers []map[string]string, caps DeviceCapabilities) (string, error) {
-	tc := NewURLTranscoderWithHeaders(url, isLive, opts, plan, extractor, urls, headers)
-	tc.caps = caps
+	return s.AddTranscodeStream(ctx, url, title, isLive, opts, plan, extractor,
+		&StreamSource{urls: urls, headers: headers}, caps)
+}
+
+// AddTranscodeStream 用完整解析结果（含候选变体与编码信息）注册在线视频会话。
+func (s *StreamServer) AddTranscodeStream(ctx context.Context, url, title string, isLive bool, opts Options, plan Plan, extractor string, src *StreamSource, caps DeviceCapabilities) (string, error) {
+	tc := newURLTranscoderFromSource(url, isLive, opts, plan, extractor, src, caps)
 	if err := tc.PrefetchDirect(ctx); err != nil {
 		return "", err
 	}
