@@ -338,6 +338,24 @@ type resolvedVariant struct {
 	Acodec  string
 }
 
+// StreamSource 是一次在线解析的完整结果：直链、每条直链必需的请求头、
+// 同分辨率候选变体与编码信息。字段不导出——app 层只负责把解析结果原样
+// 交回传输层，不依赖内部结构；传输层首次投屏即可用候选切换节点。
+type StreamSource struct {
+	urls     []string
+	headers  []map[string]string
+	variants [][]resolvedVariant
+	infos    []streamInfo
+}
+
+// Len 返回直链条数（1 条一体流，2 条分离音视频）。
+func (s *StreamSource) Len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.urls)
+}
+
 // ResolveDirect 一次 -J 调用同时返回元数据与直链。
 // 直链随 -J 附带返回（见 parseResolveJSON），不再单独调 -g，
 // 把慢代理下两次串行调用的耗时与失败率都砍掉一半。
@@ -362,15 +380,11 @@ func ResolveDirectWithHeaders(ctx context.Context, url string, opts Options) (*R
 	defer cancel()
 
 	t0 := time.Now()
-	args := append([]string{"-J", "--no-playlist", "--no-warnings", "-f", formatSelectorFor(opts.MaxHeight)}, ytDlpCommonArgs(opts)...)
-	cmd := toolCmdContext(ctx, "yt-dlp", append(args, url)...)
-	var stderr limitBuffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	out, tail, err := runYtDlpJSON(ctx, url, opts)
 	if err != nil {
-		Diagf("解析失败 %.1fs url=%.80s err=%v 舍尾=%.200s", time.Since(t0).Seconds(), url, err, ytDlpErrTail(stderr.String()))
-		if msg := ytDlpErrTail(stderr.String()); msg != "" {
-			return nil, nil, nil, fmt.Errorf("解析视频失败: %s", msg)
+		Diagf("解析失败 %.1fs url=%.80s err=%v 舍尾=%.200s", time.Since(t0).Seconds(), url, err, tail)
+		if tail != "" {
+			return nil, nil, nil, fmt.Errorf("解析视频失败: %s", tail)
 		}
 		return nil, nil, nil, fmt.Errorf("解析视频失败（站点不支持、网络不可达或代理不可用）: %w", err)
 	}
@@ -382,6 +396,56 @@ func ResolveDirectWithHeaders(ctx context.Context, url string, opts Options) (*R
 	Diagf("解析成功 %.1fs 站点=%s 直链=%d条 url=%.80s", time.Since(t0).Seconds(), resolved.Extractor, len(urls), url)
 	storeResolveCacheWithHeaders(key, resolved, urls, headers)
 	return resolved, urls, headers, nil
+}
+
+// ResolveStreamSource 解析在线视频，返回元数据与完整传输源（直链、请求头、
+// 候选变体与编码信息），使首次投屏就具备「节点断流换候选」的能力。
+//
+// 与 ResolveDirectWithHeaders 共用解析缓存；缓存条目历史上只保存直链与
+// 请求头，命中时退化为只有主链（与旧路径行为一致），未命中时一次 -J
+// 同时填满全部字段。
+func ResolveStreamSource(ctx context.Context, url string, opts Options) (*Resolved, *StreamSource, error) {
+	if !HasYtDlp() {
+		return nil, nil, MissingToolError("yt-dlp")
+	}
+	key := resolveCacheKey(url, opts.MaxHeight)
+	if resolved, urls, headers, ok := lookupResolveCacheWithHeaders(key); ok {
+		Diagf("解析命中缓存 站点=%s 直链=%d条 url=%.80s", resolved.Extractor, len(urls), url)
+		return resolved, &StreamSource{urls: urls, headers: headers}, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+
+	t0 := time.Now()
+	out, tail, err := runYtDlpJSON(ctx, url, opts)
+	if err != nil {
+		Diagf("解析失败 %.1fs url=%.80s err=%v 舍尾=%.200s", time.Since(t0).Seconds(), url, err, tail)
+		if tail != "" {
+			return nil, nil, fmt.Errorf("解析视频失败: %s", tail)
+		}
+		return nil, nil, fmt.Errorf("解析视频失败（站点不支持、网络不可达或代理不可用）: %w", err)
+	}
+	resolved, urls, headers, perr := parseResolveDetail(out)
+	if perr != nil {
+		Diagf("解析失败 %.1fs url=%.80s err=%v", time.Since(t0).Seconds(), url, perr)
+		return nil, nil, perr
+	}
+	variants, infos := streamVariantsAndInfos(out, urls)
+	Diagf("解析成功 %.1fs 站点=%s 直链=%d条 候选=%d组 url=%.80s",
+		time.Since(t0).Seconds(), resolved.Extractor, len(urls), len(variants), url)
+	storeResolveCacheWithHeaders(key, resolved, urls, headers)
+	return resolved, &StreamSource{urls: urls, headers: headers, variants: variants, infos: infos}, nil
+}
+
+// runYtDlpJSON 执行一次 -J 解析（只取元数据不下载），返回原始 JSON 与
+// stderr 摘要；超时由调用方通过 ctx 控制。
+func runYtDlpJSON(ctx context.Context, url string, opts Options) ([]byte, string, error) {
+	args := append([]string{"-J", "--no-playlist", "--no-warnings", "-f", formatSelectorFor(opts.MaxHeight)}, ytDlpCommonArgs(opts)...)
+	cmd := toolCmdContext(ctx, "yt-dlp", append(args, url)...)
+	var stderr limitBuffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	return out, ytDlpErrTail(stderr.String()), err
 }
 
 // ytDlpErrTail 提取 yt-dlp 报错的最后几行（错误摘要在末尾），最长 300 字符。
@@ -489,21 +553,28 @@ func resolveURLsWithVariants(ctx context.Context, url string, opts Options) ([]s
 	if len(urls) == 0 || len(urls) > 2 {
 		return nil, nil, nil, nil, fmt.Errorf("获取直链失败（返回 %d 条地址）", len(urls))
 	}
+	variants, infos := streamVariantsAndInfos(out, urls)
+	return urls, headers, variants, infos, nil
+}
+
+// streamVariantsAndInfos 从 -J 输出为每条直链抽取同分辨率候选与编码信息。
+func streamVariantsAndInfos(out []byte, urls []string) ([][]resolvedVariant, []streamInfo) {
 	variants := make([][]resolvedVariant, len(urls))
 	infos := make([]streamInfo, len(urls))
 	var raw resolveRaw
-	if err := json.Unmarshal(out, &raw); err == nil {
-		for i, u := range urls {
-			variants[i] = formatVariants(out, u)
-			for _, f := range raw.AllFormats {
-				if strings.TrimSpace(f.URL) == strings.TrimSpace(u) {
-					infos[i] = streamInfo{videoCodec: f.VCodec, audioCodec: f.ACodec, height: f.Height}
-					break
-				}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return variants, infos
+	}
+	for i, u := range urls {
+		variants[i] = formatVariants(out, u)
+		for _, f := range raw.AllFormats {
+			if strings.TrimSpace(f.URL) == strings.TrimSpace(u) {
+				infos[i] = streamInfo{videoCodec: f.VCodec, audioCodec: f.ACodec, height: f.Height}
+				break
 			}
 		}
 	}
-	return urls, headers, variants, infos, nil
+	return variants, infos
 }
 
 // ytDlpDirectArgs 构造取直链（-g）的 yt-dlp 参数：只取地址不下载。

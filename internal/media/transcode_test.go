@@ -151,3 +151,38 @@ func TestCodecArgsAudioTrack(t *testing.T) {
 		t.Errorf("指定 AudioTrackIndex=1 应映射 0:a:1?，参数: %v", args1)
 	}
 }
+
+// TestNewURLTranscoderFromSourceCarriesVariants 首次投屏的解析结果必须把
+// 候选变体与编码信息带进转码器，否则节点断流时无法立即切换，只能等 TTL
+// 过期后重新跑一次 yt-dlp（期间电视端黑屏/卡住）。
+func TestNewURLTranscoderFromSourceCarriesVariants(t *testing.T) {
+	src := &StreamSource{
+		urls:    []string{"https://primary"},
+		headers: []map[string]string{{"Referer": "https://example.com"}},
+		variants: [][]resolvedVariant{{
+			{URL: "https://alt", Codec: "hvc1", Height: 1080},
+		}},
+		infos: []streamInfo{{videoCodec: "avc1.640032", audioCodec: "mp4a.40.2", height: 1080}},
+	}
+	caps := DeviceCapabilities{Queried: true, SupportsHEVC: true}
+	tc := newURLTranscoderFromSource("https://example.com/v", false, Options{ProxyMode: ProxyModeNone},
+		Plan{Mode: OutputRemux, Container: ContainerFMP4, CopyVideo: true, CopyAudio: true}, "Youtube", src, caps)
+	if len(tc.cachedURLs) != 1 || tc.cachedURLs[0] != "https://primary" {
+		t.Fatalf("直链未带入: %+v", tc.cachedURLs)
+	}
+	if len(tc.cachedVariants) != 1 || len(tc.cachedVariants[0]) != 1 || tc.cachedVariants[0][0].URL != "https://alt" {
+		t.Fatalf("候选变体未带入: %+v", tc.cachedVariants)
+	}
+	if len(tc.cachedStreamInfo) != 1 || tc.cachedStreamInfo[0].videoCodec != "avc1.640032" {
+		t.Fatalf("编码信息未带入: %+v", tc.cachedStreamInfo)
+	}
+	if tc.cachedHeaders[0]["Referer"] != "https://example.com" {
+		t.Fatalf("请求头未带入: %+v", tc.cachedHeaders)
+	}
+	if tc.cachedAt.IsZero() {
+		t.Error("应记录缓存起点（避免重复解析）")
+	}
+	if !tc.caps.Queried {
+		t.Error("设备能力应一并带入")
+	}
+}

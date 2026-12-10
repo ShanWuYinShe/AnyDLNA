@@ -286,16 +286,16 @@ func (a *App) CastURL(udn, rawURL, titleOverride string) (*CastStatus, error) {
 	// 慢代理下每次 yt-dlp 调用都可能是几十秒，两次串行就是失败翻倍。
 	// socks 代理不再拦截：上游拉取已是 Go 原生 http.Client，
 	// http/https 与 socks5 都支持（见 newProxyHTTPClient）。
-	resolved, urls, headers, err := media.ResolveDirectWithHeaders(ctx, rawURL, opts)
+	resolved, src, err := media.ResolveStreamSource(ctx, rawURL, opts)
 	if err != nil {
 		media.Diagf("投屏失败 解析 url=%.80s err=%v", rawURL, err)
 		return nil, err
 	}
 	media.Diagf("投屏解析 url=%.80s 标题=%.40s 时长=%.0fs 直播=%v 站点=%s 直链=%d条",
-		rawURL, resolved.Title, resolved.DurationSec, resolved.IsLive, resolved.Extractor, len(urls))
+		rawURL, resolved.Title, resolved.DurationSec, resolved.IsLive, resolved.Extractor, src.Len())
 	plan := media.PlanForOnline(resolved.VideoCodec, resolved.AudioCodec, caps)
 	title := a.effectiveCastTitle(resolved.Title, titleOverride)
-	sessionID, err := srv.AddTranscodeURLWithCaps(ctx, rawURL, title, resolved.IsLive, opts, plan, resolved.Extractor, urls, headers, caps)
+	sessionID, err := srv.AddTranscodeStream(ctx, rawURL, title, resolved.IsLive, opts, plan, resolved.Extractor, src, caps)
 	if err != nil {
 		media.Diagf("投屏失败 预热 会话=%s err=%v", sessionID, err)
 		return nil, err

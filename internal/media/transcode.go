@@ -151,6 +151,28 @@ func NewURLTranscoderWithHeaders(url string, isLive bool, opts Options, plan Pla
 	return tc
 }
 
+// newURLTranscoderFromSource 用完整解析结果创建转码器：首次投屏即带上
+// 候选变体与编码信息，节点断流时可以直接切换，不必等直链 TTL 过期后
+// 再由传输层重新解析（那会多花 7~30 秒，期间电视端是黑屏/卡住的）。
+func newURLTranscoderFromSource(url string, isLive bool, opts Options, plan Plan, extractor string, src *StreamSource, caps DeviceCapabilities) *Transcoder {
+	t := &Transcoder{
+		srcURL: url,
+		isLive: isLive,
+		opts:   opts,
+		plan:   plan.orTranscode(),
+		pipe:   NeedsPipeMode(extractor),
+		caps:   caps,
+	}
+	if src != nil && len(src.urls) > 0 {
+		t.cachedURLs = append([]string(nil), src.urls...)
+		t.cachedHeaders = cloneHeaders(src.headers)
+		t.cachedVariants = src.variants
+		t.cachedStreamInfo = src.infos
+		t.cachedAt = time.Now()
+	}
+	return t
+}
+
 // orTranscode 把未设定模式的 Plan 归一化为完整转码，避免误用零值导致参数缺失。
 func (p Plan) orTranscode() Plan {
 	if p.Mode == "" {
