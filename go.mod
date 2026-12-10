@@ -7,7 +7,7 @@ require (
 	github.com/wailsapp/wails/v2 v2.15.0
 	golang.org/x/net v0.56.0
 	golang.org/x/sys v0.51.0
-	golang.org/x/text v0.39.0
+	golang.org/x/text v0.44.0
 )
 
 require (
