@@ -29,6 +29,12 @@ const mkvContainerName = "matroska,webm"
 // 超限说明文件异常，回退保守 verdict。
 const maxMoovSize = 64 << 20
 
+// maxMKVElementSize 是 MKV 单个元素载荷的读取上限。探测需要读载荷的只有
+// TrackType / TimestampScale / PixelWidth 这类定长字段与 CodecID / CodecPrivate，
+// 实际都是几十字节到几 KB；损坏文件声明的超大长度若先 make 再读，会在读取
+// 之前就耗尽内存，因此分配前必须按上限拒绝。
+const maxMKVElementSize = 8 << 20
+
 // goProbeFile 按魔数嗅探容器并解析，返回 Info；无法识别时返回保守 verdict。
 func goProbeFile(path string) (*Info, error) {
 	f, err := os.Open(path)
@@ -57,7 +63,13 @@ func goProbeFile(path string) (*Info, error) {
 	if head[0] == 0x1A && head[1] == 0x45 && head[2] == 0xDF && head[3] == 0xA3 {
 		info.Container = mkvContainerName
 		if err := parseMKV(f, info); err != nil {
-			return nil, err
+			// 已解析出编码信息时按 best-effort 返回：损坏/截断的 MKV 只要
+			// 轨道头还能读出，就足以决定换封装还是转码；整单报错会让用户
+			// 连转码播放的机会都没有。完全读不出编码时才如实报错。
+			if info.VideoCodec == "" && info.AudioCodec == "" {
+				return nil, err
+			}
+			Diagf("MKV 索引解析不完整，按已解析信息继续: %v", err)
 		}
 		return info, nil
 	}
@@ -89,7 +101,7 @@ type mp4Box struct {
 // readMP4Boxes 顺序读出 r 中限定长度内的顶层盒子。
 func readMP4Boxes(r io.Reader, limit int64) ([]mp4Box, error) {
 	var out []mp4Box
-	lr := io.LimitReader(r, limit)
+	lr := &io.LimitedReader{R: r, N: limit}
 	for {
 		hdr := make([]byte, 8)
 		if _, err := io.ReadFull(lr, hdr); err != nil {
@@ -100,20 +112,28 @@ func readMP4Boxes(r io.Reader, limit int64) ([]mp4Box, error) {
 		}
 		size := int64(binary.BigEndian.Uint32(hdr[0:4]))
 		typ := string(hdr[4:8])
+		headerSize := int64(8)
 		if size == 1 {
 			ext := make([]byte, 8)
 			if _, err := io.ReadFull(lr, ext); err != nil {
 				return nil, err
 			}
 			size = int64(binary.BigEndian.Uint64(ext))
+			headerSize = 16
 		} else if size == 0 {
 			// size 0 表示延伸到末尾：载荷未知，不支持。
 			return nil, fmt.Errorf("不支持的盒子 %s（size=0）", typ)
 		}
-		if size < 8 {
+		if size < headerSize {
 			return nil, fmt.Errorf("非法盒子 %s 长度 %d", typ, size)
 		}
-		payload := make([]byte, size-8)
+		payloadLen := size - headerSize
+		// 先按剩余上限校验、再分配：损坏文件的长度字段可达几 GB，
+		// 直接 make 会在读取前就触发 OOM（子盒子尤其容易命中）。
+		if payloadLen > lr.N {
+			return nil, fmt.Errorf("盒子 %s 载荷长度 %d 超出剩余上限 %d", typ, payloadLen, lr.N)
+		}
+		payload := make([]byte, payloadLen)
 		if _, err := io.ReadFull(lr, payload); err != nil {
 			return nil, fmt.Errorf("盒子 %s 载荷不完整: %w", typ, err)
 		}
@@ -139,27 +159,32 @@ func parseMP4(f *os.File, info *Info) error {
 		}
 		size := int64(binary.BigEndian.Uint32(hdr[0:4]))
 		typ := string(hdr[4:8])
+		headerSize := int64(8)
 		if size == 1 {
 			ext := make([]byte, 8)
 			if _, err := io.ReadFull(f, ext); err != nil {
 				return err
 			}
 			size = int64(binary.BigEndian.Uint64(ext))
+			// 64 位 largesize 盒子的头是 16 字节（size+type+largesize）：
+			// 跳过载荷时必须减 16，否则会多跳 8 字节、错位读到下一个盒子。
+			headerSize = 16
 		}
-		if size < 8 {
-			return fmt.Errorf("非法顶层盒子 %s", typ)
+		if size < headerSize {
+			return fmt.Errorf("非法顶层盒子 %s 长度 %d", typ, size)
 		}
 		if typ == "moov" {
-			if size-8 > maxMoovSize {
-				return fmt.Errorf("moov 过大（%d 字节）", size)
+			payloadLen := size - headerSize
+			if payloadLen > maxMoovSize {
+				return fmt.Errorf("moov 过大（%d 字节）", payloadLen)
 			}
-			moov := make([]byte, size-8)
+			moov := make([]byte, payloadLen)
 			if _, err := io.ReadFull(f, moov); err != nil {
 				return fmt.Errorf("moov 不完整: %w", err)
 			}
 			return parseMoov(moov, info)
 		}
-		if _, err := f.Seek(size-8, io.SeekCurrent); err != nil {
+		if _, err := f.Seek(size-headerSize, io.SeekCurrent); err != nil {
 			return err
 		}
 	}
@@ -188,7 +213,9 @@ func parseMVHD(p []byte) float64 {
 		return 0
 	}
 	if p[0] == 1 {
-		if len(p) < 28 {
+		// v1 的时间刻度在 20..24、时长在 24..32：守卫必须覆盖到 32，
+		// 否则载荷 28~31 字节的损坏/构造文件会在这里越界 panic。
+		if len(p) < 32 {
 			return 0
 		}
 		ts := binary.BigEndian.Uint32(p[20:24])
@@ -491,6 +518,9 @@ func (r *mkvReader) bytes(n int64) ([]byte, error) {
 	if n < 0 || (r.left >= 0 && n > r.left) {
 		return nil, fmt.Errorf("元素越界")
 	}
+	if n > maxMKVElementSize {
+		return nil, fmt.Errorf("MKV 元素过大: %d 字节", n)
+	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r.f, buf); err != nil {
 		return nil, err
@@ -657,17 +687,18 @@ func parseInfo(r *mkvReader) (timeScale uint64, duration float64, haveDuration b
 				return 0, 0, false, err
 			}
 		case ebmlDuration:
+			// 先校验长度再读：声明 1GB 的 "时长" 字段不该先分配再报错。
+			if size != 4 && size != 8 {
+				return 0, 0, false, fmt.Errorf("非法时长长度 %d", size)
+			}
 			b, err := r.bytes(size)
 			if err != nil {
 				return 0, 0, false, err
 			}
-			switch size {
-			case 4:
+			if size == 4 {
 				duration = float64(math.Float32frombits(binary.BigEndian.Uint32(b)))
-			case 8:
+			} else {
 				duration = math.Float64frombits(binary.BigEndian.Uint64(b))
-			default:
-				return 0, 0, false, fmt.Errorf("非法时长长度 %d", size)
 			}
 			haveDuration = true
 		default:

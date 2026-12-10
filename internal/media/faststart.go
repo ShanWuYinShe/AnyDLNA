@@ -8,9 +8,12 @@ import (
 )
 
 // mp4Atom 是 MP4 文件中的一个顶层 box。
+// HeaderSize 区分普通盒子（8 字节）与 64 位 largesize 盒子（16 字节）：
+// 跳过载荷时必须减去它，否则会多跳 8 字节、错位读到下一个盒子。
 type mp4Atom struct {
-	Type string
-	Size uint64
+	Type       string
+	Size       uint64
+	HeaderSize uint64
 }
 
 // IsFastStart 判断 MP4/MOV 文件是否把索引（moov）放在媒体数据（mdat）之前。
@@ -51,11 +54,11 @@ func IsFastStart(path string) (bool, error) {
 		if moovPos >= 0 && mdatPos >= 0 {
 			break
 		}
-		// 跳过该 box 的剩余内容。
-		if atom.Size < 8 {
+		// 跳过该 box 的剩余内容（largesize 盒子的头部是 16 字节）。
+		if atom.Size < atom.HeaderSize {
 			return false, fmt.Errorf("MP4 box %q 长度非法: %d", atom.Type, atom.Size)
 		}
-		if _, err := f.Seek(int64(atom.Size-8), io.SeekCurrent); err != nil {
+		if _, err := f.Seek(int64(atom.Size-atom.HeaderSize), io.SeekCurrent); err != nil {
 			return false, err
 		}
 		index++
@@ -84,6 +87,7 @@ func readMP4Atom(f *os.File) (mp4Atom, error) {
 	}
 	size := uint64(binary.BigEndian.Uint32(header[:4]))
 	atomType := string(header[4:8])
+	headerSize := uint64(8)
 
 	switch size {
 	case 0:
@@ -107,6 +111,7 @@ func readMP4Atom(f *os.File) (mp4Atom, error) {
 			return mp4Atom{}, err
 		}
 		size = binary.BigEndian.Uint64(extended[:])
+		headerSize = 16
 	}
-	return mp4Atom{Type: atomType, Size: size}, nil
+	return mp4Atom{Type: atomType, Size: size, HeaderSize: headerSize}, nil
 }

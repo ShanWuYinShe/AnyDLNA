@@ -64,16 +64,19 @@ func mdiaBox(handler string, timescale, duration uint32, stsdKids ...[]byte) []b
 	return mp4box("mdia", mdhd, hdlr, minf)
 }
 
-// synthMP4 拼最小测试文件：mvhd 15 秒 + H264(High)视频轨 + AAC 音频轨。
-func synthMP4() []byte {
-	ftyp := mp4box("ftyp", []byte("isom"))
+// synthMOOV 拼最小 moov：mvhd 15 秒 + H264(High)视频轨 + AAC 音频轨。
+func synthMOOV() []byte {
 	mvhd := mp4box("mvhd", append(append([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, u32(1000)...), append(u32(15000), 0, 1, 0, 0)...))
 	video := mp4box("trak", mdiaBox("vide", 30000, 450000,
 		visualEntry("avc1", 640, 360, avcCBox(100))))
 	audio := mp4box("trak", mdiaBox("soun", 44100, 661500,
 		audioEntryV0("mp4a", esdsBox(0x40))))
-	moov := mp4box("moov", mvhd, video, audio)
-	return append(ftyp, moov...)
+	return mp4box("moov", mvhd, video, audio)
+}
+
+// synthMP4 拼最小测试文件：ftyp + synthMOOV。
+func synthMP4() []byte {
+	return append(mp4box("ftyp", []byte("isom")), synthMOOV()...)
 }
 
 // TestGoProbeSynthMP4 合成文件解析正确。
@@ -461,4 +464,175 @@ func probeWithFFprobe(path string) (*Info, error) {
 		}
 	}
 	return info, nil
+}
+
+// writeProbeTemp 把 data 写入临时文件并返回路径（测试结束自动删除）。
+func writeProbeTemp(t *testing.T, pattern string, data []byte) string {
+	t.Helper()
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(f.Name()) })
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return f.Name()
+}
+
+// TestParseMVHDShortV1Payload 载荷不足 32 字节的 v1 mvhd 不能越界 panic。
+//
+// 回归背景：旧守卫是 len(p) < 28，随后直接读 p[24:32]；载荷 28~31 字节的
+// 损坏/构造 MP4 会让点选文件变成进程崩溃（Go panic 走 exit(2)）。
+func TestParseMVHDShortV1Payload(t *testing.T) {
+	for _, n := range []int{4, 20, 27, 28, 31} {
+		p := make([]byte, n)
+		if n > 0 {
+			p[0] = 1 // version=1
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("载荷 %d 字节时 panic: %v", n, r)
+				}
+			}()
+			if got := parseMVHD(p); got != 0 {
+				t.Fatalf("载荷 %d 字节时应返回 0，实得 %v", n, got)
+			}
+		}()
+	}
+	// 完整 v1 载荷仍应正确解析：timescale=1000、duration=15000 → 15 秒。
+	p := make([]byte, 32)
+	p[0] = 1
+	binary.BigEndian.PutUint32(p[20:24], 1000)
+	binary.BigEndian.PutUint64(p[24:32], 15000)
+	if got := parseMVHD(p); got != 15 {
+		t.Fatalf("完整 v1 载荷时长解析错误: %v", got)
+	}
+}
+
+// largeSizeMdat 拼一个使用 64 位 largesize 头的 mdat（1KB 占位载荷）。
+func largeSizeMdat() []byte {
+	payload := make([]byte, 1024)
+	out := make([]byte, 16+len(payload))
+	binary.BigEndian.PutUint32(out[0:4], 1) // size==1 → 读 64 位扩展长度
+	copy(out[4:8], "mdat")
+	binary.BigEndian.PutUint64(out[8:16], uint64(len(out)))
+	copy(out[16:], payload)
+	return out
+}
+
+// TestGoProbeLargeSizeMdat 顶层 64 位 largesize 盒子（>4GB 大文件的常见形态）：
+// 跳过 mdat 时头部是 16 字节而不是 8 字节，少算会错位读到 moov 内部。
+func TestGoProbeLargeSizeMdat(t *testing.T) {
+	ftyp := mp4box("ftyp", []byte("isom"))
+	moov := synthMOOV()
+	mdat := largeSizeMdat()
+
+	cases := []struct {
+		name      string
+		mdatFirst bool
+		wantFast  bool
+		desc      string
+	}{
+		{"mdat 在前 (moov 在尾)", true, false, "大于 4GB 的录像/影片常见形态"},
+		{"mdat 在后 (moov 在前)", false, true, "faststart 文件"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := make([]byte, 0, len(ftyp)+len(moov)+len(mdat))
+			out = append(out, ftyp...)
+			if tc.mdatFirst {
+				out = append(out, mdat...)
+				out = append(out, moov...)
+			} else {
+				out = append(out, moov...)
+				out = append(out, mdat...)
+			}
+			path := writeProbeTemp(t, "probe-largesize-*.mp4", out)
+			got, err := goProbeFile(path)
+			if err != nil {
+				t.Fatalf("%s：探测失败（旧实现会在这里错位读）: %v", tc.desc, err)
+			}
+			if got.VideoCodec != "h264" || got.AudioCodec != "aac" {
+				t.Fatalf("%s：编码解析错误: %+v", tc.desc, got)
+			}
+			if got.DurationSec != 15 {
+				t.Fatalf("%s：时长解析错误: %v", tc.desc, got.DurationSec)
+			}
+			if got.FastStart != tc.wantFast {
+				t.Fatalf("%s：FastStart 应为 %v，实得 %v", tc.desc, tc.wantFast, got.FastStart)
+			}
+			// 直接校验 IsFastStart：goProbeFile 走 parseMP4，FastStart 是独立扫描器，
+			// 两者共用「跳过盒子」的头部长度规则，必须分别锁住。
+			fast, err := IsFastStart(path)
+			if err != nil {
+				t.Fatalf("%s：IsFastStart 失败: %v", tc.desc, err)
+			}
+			if fast != tc.wantFast {
+				t.Fatalf("%s：IsFastStart 应为 %v，实得 %v", tc.desc, tc.wantFast, fast)
+			}
+		})
+	}
+}
+
+// TestReadMP4BoxesRejectsOversizedDeclaredLength 损坏文件声明 4GB 载荷时
+// 必须在分配前拒绝，不能先 make 再读（会直接 OOM）。错误信息用于区分
+// 「分配前按上限拒绝」与「分配后读失败」两条路径。
+func TestReadMP4BoxesRejectsOversizedDeclaredLength(t *testing.T) {
+	box := make([]byte, 8)
+	binary.BigEndian.PutUint32(box[0:4], 0xFFFFFFFF)
+	copy(box[4:8], "junk")
+	_, err := readMP4Boxes(bytes.NewReader(box), int64(len(box)))
+	if err == nil {
+		t.Fatal("超过读取上限的声明长度应报错")
+	}
+	if !strings.Contains(err.Error(), "超出剩余上限") {
+		t.Fatalf("应在分配前按上限拒绝，实得错误: %v", err)
+	}
+}
+
+// TestMKVRejectsOversizedElement MKV 元素声明超过上限的长度时立即报错。
+// 文件里真的写入 8MB+1 字节，确保「未加上限」的实现会读取成功而不是靠 EOF 失败。
+func TestMKVRejectsOversizedElement(t *testing.T) {
+	path := writeProbeTemp(t, "mkv-cap-*.mkv", make([]byte, maxMKVElementSize+1))
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r := &mkvReader{f: f, left: maxMKVElementSize + 1}
+	_, err = r.bytes(maxMKVElementSize + 1)
+	if err == nil {
+		t.Fatal("超过上限的元素长度应被拒绝")
+	}
+	if !strings.Contains(err.Error(), "过大") {
+		t.Fatalf("应命中元素上限拒绝路径，实得错误: %v", err)
+	}
+}
+
+// TestGoProbeTruncatedMKVBestEffort 已解析出视频轨的截断 MKV 应尽力返回：
+// 只要编码信息足够决定换封装/转码，就不该让用户完全无法投屏。
+func TestGoProbeTruncatedMKVBestEffort(t *testing.T) {
+	data := synthMKV()
+	audioEntry := ebml(0xAE,
+		ebmlUint(0xD7, 2),
+		ebmlUint(0x83, 2),
+		ebmlString(0x86, "A_AAC"),
+	)
+	i := bytes.LastIndex(data, audioEntry)
+	if i < 0 {
+		t.Fatal("合成 MKV 中未找到音频轨")
+	}
+	got, err := goProbeFile(writeProbeTemp(t, "probe-cut-mkv-*.mkv", data[:i]))
+	if err != nil {
+		t.Fatalf("已解析出视频编码的截断 MKV 应 best-effort 返回: %v", err)
+	}
+	if got.VideoCodec != "h264" {
+		t.Fatalf("应保留已解析的视频编码 h264，实得 %q", got.VideoCodec)
+	}
 }
