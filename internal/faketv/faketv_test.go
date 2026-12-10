@@ -3,9 +3,11 @@ package faketv
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -189,5 +191,102 @@ func TestEnablePlayerNoFFplay(t *testing.T) {
 	defer tv.Close()
 	if err := tv.EnablePlayer(); err == nil {
 		t.Fatal("无 ffplay 时应报错")
+	}
+}
+
+func newDescribedTV(t *testing.T) (*TV, *dlna.Device) {
+	t.Helper()
+	tv, err := New()
+	if err != nil {
+		t.Fatalf("启动假电视失败: %v", err)
+	}
+	t.Cleanup(tv.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dev, err := dlna.Describe(ctx, http.DefaultClient, tv.DescriptionURL())
+	if err != nil {
+		t.Fatalf("读取假电视描述失败: %v", err)
+	}
+	return tv, dev
+}
+
+// TestConnectionManagerProtocolInfo 假电视必须像真实电视一样暴露
+// ConnectionManager 与 GetProtocolInfo，否则应用能力协商路径在 E2E 中
+// 永远走「未查询到能力」的保守分支。
+func TestConnectionManagerProtocolInfo(t *testing.T) {
+	_, dev := newDescribedTV(t)
+	if !dev.HasConnectionManager() {
+		t.Fatal("假电视描述缺少 ConnectionManager 服务")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	caps, err := dlna.NewRenderer(dev).QueryProtocolInfo(ctx)
+	if err != nil {
+		t.Fatalf("查询假电视能力失败: %v", err)
+	}
+	if !caps.Queried {
+		t.Fatal("Queried 应为 true")
+	}
+	for _, mime := range []string{"video/mp4", "video/mp2t", "audio/mp4"} {
+		if !caps.SupportsMIME(mime) {
+			t.Errorf("假电视应声明支持 %s，实际 Sink=%+v", mime, caps.Sink)
+		}
+	}
+	// 默认假电视刻意不声明 HEVC/AC3，应用应据此选择保守方案。
+	if caps.SupportsHEVC() {
+		t.Error("默认假电视不应声明 HEVC")
+	}
+	if caps.SupportsAC3() {
+		t.Error("默认假电视不应声明 AC3")
+	}
+	videos := caps.VideoMIMEs()
+	if len(videos) != 2 || videos[0] != "video/mp2t" || videos[1] != "video/mp4" {
+		t.Fatalf("VideoMIMEs 应按排序返回 mp2t/mp4，实得 %v", videos)
+	}
+}
+
+// TestConnectionManagerResponseNamespace 响应 Envelope 的命名空间必须与
+// 请求的服务一致；写成 AVTransport 时真实客户端可能按命名空间解析失败。
+func TestConnectionManagerResponseNamespace(t *testing.T) {
+	_, dev := newDescribedTV(t)
+	svc := dev.Service(dlna.ConnectionManagerServiceType)
+	if svc == nil {
+		t.Fatal("缺少 ConnectionManager 服务")
+	}
+	body := "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:GetProtocolInfo xmlns:u=\"urn:schemas-upnp-org:service:ConnectionManager:1\"/></s:Body></s:Envelope>"
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, svc.ControlURL, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "text/xml; charset=utf-8")
+	req.Header.Set("SOAPACTION", "\"urn:schemas-upnp-org:service:ConnectionManager:1#GetProtocolInfo\"")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	text := string(data)
+	if !strings.Contains(text, "xmlns:u=\"urn:schemas-upnp-org:service:ConnectionManager:1\"") {
+		t.Fatalf("响应命名空间不是 ConnectionManager: %s", text)
+	}
+	if !strings.Contains(text, "<Sink>") {
+		t.Fatalf("响应缺少 Sink: %s", text)
+	}
+}
+
+// TestControlRoutesAVTransportAfterCM 加入 ConnectionManager 后，原有
+// AVTransport 动作的路由与响应解析不能被破坏。
+func TestControlRoutesAVTransportAfterCM(t *testing.T) {
+	_, dev := newDescribedTV(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	state, err := dlna.NewRenderer(dev).TransportState(ctx)
+	if err != nil {
+		t.Fatalf("GetTransportInfo 失败: %v", err)
+	}
+	if state != "STOPPED" {
+		t.Fatalf("初始状态应为 STOPPED，实得 %q", state)
 	}
 }

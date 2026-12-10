@@ -8,6 +8,7 @@ package faketv
 import (
 	"context"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -86,7 +87,8 @@ func New() (*TV, error) {
 	mux.HandleFunc("/description.xml", t.serveDescription)
 	mux.HandleFunc("/avt/control", t.serveControl)
 	mux.HandleFunc("/rc/control", t.serveControl)
-	t.server = &http.Server{Handler: mux}
+	mux.HandleFunc("/cm/control", t.serveControl)
+	t.server = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = t.server.Serve(ln) }()
 	go t.ssdpResponder()
 	// 主动广播上线，应用的被动监听也能发现。
@@ -165,10 +167,24 @@ func (t *TV) serveDescription(w http.ResponseWriter, _ *http.Request) {
 <controlURL>/rc/control</controlURL>
 <eventURL>/rc/event</eventURL>
 </service>
+<service>
+<serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>
+<serviceId>urn:upnp-org:serviceId:ConnectionManager</serviceId>
+<SCPDURL>/cm/scpd.xml</SCPDURL>
+<controlURL>/cm/control</controlURL>
+<eventURL>/cm/event</eventURL>
+</service>
 </serviceList>
 </device>
 </root>`)
 }
+
+// fakeTVSinkProtocolInfo 是假电视声明的接收能力：1080p H.264/AAC MP4 与
+// MPEG-TS（投屏链路实际拉的就是 TS）。刻意不含 HEVC/AC3，用来验证应用在
+// 设备能力有限时的保守降级。
+const fakeTVSinkProtocolInfo = "http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_MP_HD_1080i_AAC," +
+	"http-get:*:video/mp2t:*," +
+	"http-get:*:audio/mp4:DLNA.ORG_PN=AAC_ISO_320"
 
 var tagRe = regexp.MustCompile(`<(\w+)>([^<]*)</\w+>`)
 
@@ -177,9 +193,13 @@ var tagRe = regexp.MustCompile(`<(\w+)>([^<]*)</\w+>`)
 func (t *TV) serveControl(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	action := ""
+	// SOAPACTION 形如 "urn:schemas-upnp-org:service:ConnectionManager:1#GetProtocolInfo"；
+	// 响应 Envelope 的命名空间必须与请求的服务一致，不能一律写 AVTransport。
+	serviceType := "urn:schemas-upnp-org:service:AVTransport:1"
 	if sa := r.Header.Get("SOAPACTION"); sa != "" {
 		if i := strings.LastIndex(sa, "#"); i >= 0 {
 			action = strings.Trim(sa[i+1:], `"`)
+			serviceType = strings.Trim(sa[:i], `"`)
 		}
 	}
 	args := map[string]string{}
@@ -211,6 +231,9 @@ func (t *TV) serveControl(w http.ResponseWriter, r *http.Request) {
 		out = "<CurrentTransportState>" + t.State() + "</CurrentTransportState>"
 	case "GetPositionInfo":
 		out = "<RelTime>" + t.relTime() + "</RelTime><TrackDuration>" + clock(t.duration) + "</TrackDuration>"
+	case "GetProtocolInfo":
+		// Source 为空（渲染器不需要发送），Sink 是设备能接收的格式列表。
+		out = "<Source></Source><Sink>" + html.EscapeString(fakeTVSinkProtocolInfo) + "</Sink>"
 	case "GetVolume":
 		out = "<CurrentVolume>30</CurrentVolume>"
 	case "SetVolume":
@@ -220,7 +243,7 @@ func (t *TV) serveControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
-	fmt.Fprintf(w, `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:%sResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">%s</u:%sResponse></s:Body></s:Envelope>`, action, out, action)
+	fmt.Fprintf(w, `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:%sResponse xmlns:u="%s">%s</u:%sResponse></s:Body></s:Envelope>`, action, serviceType, out, action)
 }
 
 // startPlayback 后台 GET 播放地址并消费流，模拟电视拉流。
