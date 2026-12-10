@@ -51,6 +51,7 @@ type Manager struct {
 
 	mu   sync.Mutex
 	cmd  *exec.Cmd
+	done chan struct{} // 进程退出后由 watchProcess 关闭；nil 表示当前无进程
 	port int
 	path string // 浏览器级 WebSocket 路径
 	exe  string
@@ -93,15 +94,45 @@ func (m *Manager) Running() bool {
 }
 
 // runningLocked 报告实例是否仍在运行；调用方须持有 m.mu。
+//
+// 不能依赖 cmd.ProcessState：它只有 Wait 之后才非空，而旧实现没有任何
+// 地方在用户手动关窗后调用 Wait，于是状态永远显示「运行中」。退出检测
+// 由 watchProcessLocked 的 reaper 负责（关闭 done 并清空字段）。
 func (m *Manager) runningLocked() bool {
 	if m.cmd == nil || m.cmd.Process == nil {
 		return false
 	}
-	// 进程已退出但未回收时按未运行处理。
-	if m.cmd.ProcessState != nil && m.cmd.ProcessState.Exited() {
-		return false
+	if m.done == nil {
+		return true
 	}
-	return true
+	select {
+	case <-m.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// watchProcessLocked 登记已启动的浏览器进程并启动退出监视，返回进程退出
+// 时关闭的通道；调用方须持有 m.mu。
+//
+// os/exec 规定 Wait 只能调用一次，因此由这个 reaper 统一回收：既避免僵尸
+// 进程，又能在用户手动关窗/浏览器崩溃后把 Running、端口与路径恢复为空，
+// 让下一次「打开登录窗口」重新启动而不是复用失效端口。
+func (m *Manager) watchProcessLocked(cmd *exec.Cmd, exe string) <-chan struct{} {
+	done := make(chan struct{})
+	m.cmd, m.exe, m.done = cmd, exe, done
+	go func() {
+		_ = cmd.Wait()
+		m.mu.Lock()
+		if m.done == done {
+			m.cmd, m.done = nil, nil
+			m.port, m.path, m.exe = 0, "", ""
+		}
+		close(done)
+		m.mu.Unlock()
+	}()
+	return done
 }
 
 // Executable 返回当前使用的浏览器可执行文件路径。
@@ -121,6 +152,10 @@ func (m *Manager) Start(ctx context.Context, url, exePath string) (reused bool, 
 	if m.runningLocked() {
 		port := m.port
 		m.mu.Unlock()
+		if port == 0 {
+			// 进程已拉起但 DevTools 端口还没就绪：此时再启动会双开同一 profile。
+			return true, errors.New("登录浏览器正在启动，请稍候再试")
+		}
 		if err := m.openTab(ctx, port, url); err != nil {
 			return true, err
 		}
@@ -164,45 +199,61 @@ func (m *Manager) Start(ctx context.Context, url, exePath string) (reused bool, 
 		return false, fmt.Errorf("启动浏览器失败: %w", err)
 	}
 
-	port, wsPath, err := waitDevToolsPort(ctx, portFile)
+	// 进程一启动就登记并监视：用户此时点「关闭登录窗口」也能回收它，
+	// 不必等 DevTools 端口就绪；浏览器提前退出时等待也能立即失败。
+	m.mu.Lock()
+	procDone := m.watchProcessLocked(cmd, bin)
+	m.mu.Unlock()
+
+	port, wsPath, err := waitDevToolsPort(ctx, portFile, procDone)
 	if err != nil {
 		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		<-procDone
 		return false, err
 	}
 
 	m.mu.Lock()
-	m.cmd, m.port, m.path, m.exe = cmd, port, wsPath, bin
+	if m.cmd != cmd {
+		// 启动期间浏览器已退出或被关闭：不能再把端口登记到一个已失效实例上。
+		m.mu.Unlock()
+		return false, errors.New("登录浏览器在启动过程中退出，请重试")
+	}
+	m.port, m.path = port, wsPath
 	m.mu.Unlock()
 	return false, nil
 }
 
-// Close 关闭由本管理器启动的浏览器实例并回收进程。
+// Close 关闭由本管理器启动的浏览器实例并等待 reaper 回收进程。
+//
+// 状态清理由 watchProcessLocked 的 reaper 统一完成（Wait 只能调用一次），
+// 这里只负责发关闭指令、超时强杀与等待。
 func (m *Manager) Close() {
 	m.mu.Lock()
-	cmd, port, wsPath := m.cmd, m.port, m.path
-	m.cmd, m.port, m.path = nil, 0, ""
+	cmd, port, wsPath, done := m.cmd, m.port, m.path, m.done
 	m.mu.Unlock()
 
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
 	// 先请求优雅退出（保证 Cookie 落盘），超时后强制结束。
+	// 启动中（端口尚未就绪）跳过 CDP，直接走下面的等待/强杀。
 	if port > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_, _ = m.callCDP(ctx, port, wsPath, "Browser.close", nil)
 		cancel()
 	}
-	done := make(chan struct{})
-	go func() {
-		_, _ = cmd.Process.Wait()
-		close(done)
-	}()
+	if done == nil {
+		_ = cmd.Process.Kill()
+		return
+	}
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		_ = cmd.Process.Kill()
-		<-done
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
 	}
 }
 
@@ -224,6 +275,9 @@ func (m *Manager) Cookies(ctx context.Context) ([]Cookie, error) {
 
 	if !running {
 		return nil, errors.New("浏览器未在运行，请先打开登录窗口")
+	}
+	if port == 0 {
+		return nil, errors.New("登录浏览器仍在启动，请稍候再试")
 	}
 	raw, err := m.callCDP(ctx, port, wsPath, "Storage.getCookies", map[string]any{})
 	if err != nil {
@@ -339,7 +393,7 @@ func (m *Manager) callCDP(ctx context.Context, port int, wsPath, method string, 
 
 // waitDevToolsPort 等待浏览器写出 DevToolsActivePort 文件并解析端口与路径。
 // 文件第一行是端口，第二行是浏览器级 WebSocket 路径。
-func waitDevToolsPort(ctx context.Context, path string) (int, string, error) {
+func waitDevToolsPort(ctx context.Context, path string, procDone <-chan struct{}) (int, string, error) {
 	deadline := time.Now().Add(30 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
@@ -347,6 +401,15 @@ func waitDevToolsPort(ctx context.Context, path string) (int, string, error) {
 	for time.Now().Before(deadline) {
 		if err := ctx.Err(); err != nil {
 			return 0, "", err
+		}
+		// Chromium 在 profile 已被残留实例占用时，会把 URL 转交旧实例并立刻
+		// 退出，DevToolsActivePort 因而永远不出现；必须尽快报错而不是干等 30 秒。
+		if procDone != nil {
+			select {
+			case <-procDone:
+				return 0, "", errors.New("浏览器进程已退出，可能已有实例占用了该 profile")
+			default:
+			}
 		}
 		if data, err := os.ReadFile(path); err == nil {
 			lines := strings.Split(strings.TrimSpace(string(data)), "\n")
