@@ -47,6 +47,7 @@ type App struct {
 	sessionID    string         // 当前流会话 ID
 	castFile     string
 	castMode     string
+	castLive     bool // 当前投屏是否为直播/实时采集（无时间轴，禁止进度拖动）
 	castDuration float64
 	castMIME     string
 	castSubURL   string

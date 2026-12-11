@@ -622,7 +622,8 @@ function startControls(st, opts = {}) {
     $('btnPlayPause').textContent = '暂停';
     state.stoppedCount = 0;
     state.unknownCount = 0;
-    state.live = !!opts.live;
+    // 正常投屏由调用方明确传 live；应用重启恢复控制时用后端 CastStatus.live。
+    state.live = opts.live !== undefined ? !!opts.live : !!(st && st.live);
     setSeekEnabled(!state.live);
     stopPolling(); // 代次 +1，让上一段投屏的响应/定时器全部失效
     poll(state.pollToken);
