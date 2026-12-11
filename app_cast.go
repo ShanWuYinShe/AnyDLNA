@@ -45,6 +45,8 @@ type CastStatus struct {
 	// Mode 取值：direct=原文件直出，remux=换封装（不重编码视频），
 	// transcode=完整转码，stream=在线视频中转。
 	Mode string `json:"mode"`
+	// Live 表示直播/实时采集：前端据此禁用进度条，重启恢复控制时也保留。
+	Live bool `json:"live"`
 }
 
 // ResolvedInfo 是在线视频 URL 的解析预览。
@@ -166,7 +168,7 @@ func (a *App) Cast(udn, path, titleOverride string) (*CastStatus, error) {
 	if info.SubtitlePath != "" {
 		subURL = srv.SubtitleURL(ip, sessionID)
 	}
-	return a.startCast(dev, srv, sessionID, title, playURL, mime, mode, ctx, info.DurationSec, subURL)
+	return a.startCast(dev, srv, sessionID, title, playURL, mime, mode, ctx, info.DurationSec, subURL, false)
 }
 
 // ResolveURL 解析在线视频页面地址，返回标题、时长等预览信息。
@@ -306,7 +308,7 @@ func (a *App) CastURL(udn, rawURL, titleOverride string) (*CastStatus, error) {
 		return nil, fmt.Errorf("获取本机局域网地址失败: %w", err)
 	}
 	playURL := srv.URL(ip, sessionID, false)
-	status, err := a.startCast(dev, srv, sessionID, title, playURL, plan.OutputMIME(), string(plan.Mode), ctx, resolved.DurationSec, "")
+	status, err := a.startCast(dev, srv, sessionID, title, playURL, plan.OutputMIME(), string(plan.Mode), ctx, resolved.DurationSec, "", resolved.IsLive)
 	if err != nil {
 		media.Diagf("投屏失败 下发 设备=%s err=%v", dev.FriendlyName, err)
 		return nil, err
@@ -348,7 +350,7 @@ func playWithRetry(ctx context.Context, renderer *dlna.Renderer, maxAttempts int
 
 // startCast 向设备下发播放地址并登记投屏状态；失败时回收会话。
 // 调用方须持有 a.castMu，且不得持有 a.mu。
-func (a *App) startCast(dev *dlna.Device, srv *media.StreamServer, sessionID, title, playURL, streamMIME, mode string, ctx context.Context, durationSec float64, subtitleURL string) (*CastStatus, error) {
+func (a *App) startCast(dev *dlna.Device, srv *media.StreamServer, sessionID, title, playURL, streamMIME, mode string, ctx context.Context, durationSec float64, subtitleURL string, live bool) (*CastStatus, error) {
 	// 先停掉上一次投屏（回收在 a.mu 之外完成）。
 	a.stopCast()
 
@@ -375,14 +377,15 @@ func (a *App) startCast(dev *dlna.Device, srv *media.StreamServer, sessionID, ti
 	a.sessionID = sessionID
 	a.castFile = title
 	a.castMode = mode
+	a.castLive = live
 	a.castDuration = durationSec
 	a.castMIME = streamMIME
 	a.castSubURL = subtitleURL
 	a.mu.Unlock()
 
-	a.saveCastState(dev.UDN, dev.Location, title, mode)
+	a.saveCastState(dev.UDN, dev.Location, title, mode, live)
 
-	return &CastStatus{Active: true, Device: dev.FriendlyName, File: title, Mode: mode}, nil
+	return &CastStatus{Active: true, Device: dev.FriendlyName, File: title, Mode: mode, Live: live}, nil
 }
 
 // stopCast 清理当前投屏状态并回收流会话。
@@ -395,6 +398,7 @@ func (a *App) stopCast() {
 	a.sessionID = ""
 	a.castFile = ""
 	a.castMode = ""
+	a.castLive = false
 	a.castDuration = 0
 	a.castMIME = ""
 	a.castSubURL = ""
@@ -414,6 +418,7 @@ type castSessionState struct {
 	Location string `json:"location"` // 设备描述地址，重启后据此重新拉取
 	Title    string `json:"title"`
 	Mode     string `json:"mode"`
+	Live     bool   `json:"live,omitempty"`
 }
 
 // castStatePath 返回投屏会话快照文件路径。
@@ -427,7 +432,7 @@ func castStatePath() (string, error) {
 
 // saveCastState 持久化当前投屏会话。写失败只记日志：恢复是尽力而为的
 // 增强能力，不应反过来影响投屏本身。
-func (a *App) saveCastState(udn, location, title, mode string) {
+func (a *App) saveCastState(udn, location, title, mode string, live bool) {
 	path, err := castStatePath()
 	if err != nil {
 		return
@@ -435,7 +440,7 @@ func (a *App) saveCastState(udn, location, title, mode string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}
-	data, err := json.Marshal(castSessionState{UDN: udn, Location: location, Title: title, Mode: mode})
+	data, err := json.Marshal(castSessionState{UDN: udn, Location: location, Title: title, Mode: mode, Live: live})
 	if err != nil {
 		return
 	}
@@ -483,6 +488,7 @@ func (a *App) restoreCast() {
 	a.sessionID = "" // 本机流会话已随重启失效，仅恢复控制面
 	a.castFile = st.Title
 	a.castMode = st.Mode
+	a.castLive = st.Live
 	a.mu.Unlock()
 
 	a.logf("恢复上次投屏控制: %s · %s（流已随重启失效，可暂停/停止/调音量）", dev.FriendlyName, st.Title)
@@ -707,5 +713,5 @@ func (a *App) GetCastStatus() *CastStatus {
 	if a.renderer == nil {
 		return &CastStatus{}
 	}
-	return &CastStatus{Active: true, Device: a.renderer.Device().FriendlyName, File: a.castFile, Mode: a.castMode}
+	return &CastStatus{Active: true, Device: a.renderer.Device().FriendlyName, File: a.castFile, Mode: a.castMode, Live: a.castLive}
 }

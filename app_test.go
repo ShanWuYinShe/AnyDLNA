@@ -45,7 +45,7 @@ func TestCastStateSnapshot(t *testing.T) {
 	t.Setenv("HOME", dir)
 	a := NewApp()
 
-	a.saveCastState("UDN1", "http://tv/d.xml", "某视频", "direct")
+	a.saveCastState("UDN1", "http://tv/d.xml", "某视频", "direct", true)
 	path, err := castStatePath()
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +58,7 @@ func TestCastStateSnapshot(t *testing.T) {
 	if err := json.Unmarshal(data, &st); err != nil {
 		t.Fatal(err)
 	}
-	if st.UDN != "UDN1" || st.Location != "http://tv/d.xml" || st.Title != "某视频" || st.Mode != "direct" {
+	if st.UDN != "UDN1" || st.Location != "http://tv/d.xml" || st.Title != "某视频" || st.Mode != "direct" || !st.Live {
 		t.Errorf("快照内容不一致: %+v", st)
 	}
 
