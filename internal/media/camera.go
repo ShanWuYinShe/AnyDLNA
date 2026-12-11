@@ -105,11 +105,53 @@ func ListCamerasForOS(ctx context.Context, goos string) ([]CameraDevice, error) 
 		// 扫描 Linux V4L2 摄像头设备节点
 		v4lDevs := findLinuxV4L2Devices()
 		devs = append(devs, v4lDevs...)
+		// PulseAudio/PipeWire-pulse 输入源（麦克风与 monitor 回环）。
+		// pactl 缺失时返回空，不影响摄像头/屏幕枚举。
+		devs = append(devs, listPulseSources(ctx)...)
 		return devs, nil
 
 	default:
 		return nil, fmt.Errorf("当前操作系统 (%s) 暂不支持摄像头采集", goos)
 	}
+}
+
+// listPulseSources 枚举 PulseAudio（或 PipeWire 的 pipewire-pulse）输入源。
+// 依赖 pulseaudio-utils 的 pactl；命令不可用/执行失败时返回空列表，不阻塞
+// 摄像头与屏幕枚举（Linux 发行版差异大，缺 pactl 不应让整个功能失败）。
+func listPulseSources(ctx context.Context) []CameraDevice {
+	out, err := toolCmdContext(ctx, "pactl", "list", "short", "sources").Output()
+	if err != nil {
+		return nil
+	}
+	return parsePulseSources(string(out))
+}
+
+// parsePulseSources 解析 pactl list short sources 的制表符分隔输出，例如：
+//
+//	0<TAB>alsa_input.pci-0000_00_1f.3.analog-stereo<TAB>module-alsa-card.c<TAB>s16le 2ch 48000Hz<TAB>RUNNING
+//
+// 第二列是 PulseAudio source 名，可直接作为 ffmpeg -f pulse -i <name> 的
+// 设备标识；后缀 .monitor 的输出源是系统声音回环，单独标注便于用户区分。
+func parsePulseSources(out string) []CameraDevice {
+	var devs []CameraDevice
+	seen := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Split(line, "\t")
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimSpace(fields[1])
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		label := "麦克风（" + name + "）"
+		if strings.HasSuffix(strings.ToLower(name), ".monitor") {
+			label = "系统声音回环（" + name + "）"
+		}
+		devs = append(devs, CameraDevice{Kind: "audio", Index: name, Name: label})
+	}
+	return devs
 }
 
 // deviceLineRe 匹配 macOS AVFoundation 设备条目行末尾的「[N] 设备名」。
