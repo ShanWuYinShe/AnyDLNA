@@ -6,10 +6,19 @@ const state = {
     selectedUDN: null,
     pending: null,       // 待投屏来源：{type:'file'|'url', path/url, name, durationSec, ...}
     polling: null,       // 轮询定时器
+    pollToken: 0,        // 轮询代次：停止/重开时让旧响应与旧定时器失效
+    pollInFlightToken: 0, // 在途 Poll 的代次（0=无；不同代次允许并行）
+    pollPaused: false,   // 窗口隐藏时暂停轮询
     scrubbing: false,    // 用户正在拖动进度条
     stoppedCount: 0,     // 连续 STOPPED 次数，用于判定投屏结束
+    unknownCount: 0,     // 连续 UNKNOWN/请求失败次数，超限停止轮询
+    live: false,         // 当前控制条是否直播/实时采集（禁用进度）
     config: null,        // 当前设置（代理与 Cookies）
+    configLoaded: false, // 设置是否成功加载（失败时禁止保存）
     captureDevs: [],     // 最近一次检测到的摄像头/麦克风/屏幕设备
+    searching: false,    // 搜索设备是否在途
+    picking: false,      // 选择本地视频是否在途
+    resolving: false,    // 解析在线链接是否在途
 };
 
 function toast(msg, ms = 3600) {
@@ -42,6 +51,10 @@ function errText(err) {
 // ---------- 设备 ----------
 
 async function searchDevices() {
+    // 按钮没有禁用态，连续点击/回车会并发发起多次 6 秒组播搜索；
+    // 搜索本身幂等，直接用在途标记挡掉重复请求。
+    if (state.searching) return;
+    state.searching = true;
     $('deviceHint').textContent = '正在搜索局域网设备…';
     try {
         const devices = await call('SearchDevices', 6000);
@@ -53,6 +66,8 @@ async function searchDevices() {
         tryAutoSelect();
     } catch {
         $('deviceHint').textContent = '搜索失败，请重试';
+    } finally {
+        state.searching = false;
     }
 }
 
@@ -155,6 +170,7 @@ async function showDeviceCapabilities(d) {
 }
 
 async function addDeviceManually() {
+    if ($('btnAddDevice').disabled) return; // Enter 键也会触发，避免并发添加
     const host = $('deviceIp').value.trim();
     if (!host) { toast('请输入电视的 IP 地址'); return; }
     $('btnAddDevice').disabled = true;
@@ -211,9 +227,13 @@ async function loadSettings() {
     try {
         cfg = await window.go.main.App.GetConfig();
     } catch {
-        toast('读取设置失败');
+        state.configLoaded = false;
+        $('btnSaveSettings').disabled = true;
+        toast('读取设置失败，请稍后重试');
         return;
     }
+    state.configLoaded = true;
+    $('btnSaveSettings').disabled = false;
     state.config = cfg;
 
     const proxyMode = cfg.proxyMode || 'system';
@@ -265,11 +285,18 @@ async function refreshSystemProxy() {
 }
 
 // collectConfig 从界面收集设置。
+// 读设置失败时界面可能还没初始化，radio 为空会让 .value 直接抛异常；
+// 这里抛出可读错误，由调用方提示并阻止保存。
 function collectConfig() {
+    const proxyMode = document.querySelector('input[name="proxyMode"]:checked');
+    const cookieMode = document.querySelector('input[name="cookieMode"]:checked');
+    if (!proxyMode || !cookieMode) {
+        throw new Error('设置尚未加载完成，请稍后重试');
+    }
     return {
-        proxyMode: document.querySelector('input[name="proxyMode"]:checked').value,
+        proxyMode: proxyMode.value,
         proxyUrl: $('proxyInput').value.trim(),
-        cookieMode: document.querySelector('input[name="cookieMode"]:checked').value,
+        cookieMode: cookieMode.value,
         cookieBrowser: $('cookieBrowser').value,
         castTitle: $('castTitleInput').value,
         quality: $('qualitySelect').value,
@@ -277,7 +304,14 @@ function collectConfig() {
 }
 
 async function saveSettings() {
-    const cfg = collectConfig();
+    if (!state.configLoaded) { toast('设置尚未加载完成，请稍后重试'); return; }
+    let cfg;
+    try {
+        cfg = collectConfig();
+    } catch (err) {
+        toast(errText(err));
+        return;
+    }
     if (cfg.proxyMode === 'manual' && !cfg.proxyUrl) {
         toast('手动代理模式下请填写代理地址');
         return;
@@ -297,7 +331,13 @@ function showResult(el, text, ok) {
 }
 
 async function testProxy() {
-    const cfg = collectConfig();
+    let cfg;
+    try {
+        cfg = collectConfig();
+    } catch (err) {
+        showResult($('proxyResult'), errText(err), false);
+        return;
+    }
     $('btnTestProxy').disabled = true;
     $('btnTestProxy').textContent = '测试中…';
     try {
@@ -398,6 +438,10 @@ async function closeLoginBrowser() {
 
 // resetLoginBrowser 清除登录窗口的独立 profile，等同于退出所有站点登录。
 async function resetLoginBrowser() {
+    // 不可撤销的登录态清理，必须二次确认。
+    if (!window.confirm('确定要重置登录状态？所有站点的登录信息将被清除，此操作不可撤销。')) {
+        return;
+    }
     try {
         await call('ResetLoginBrowser');
         showResult($('loginResult'), '已重置登录状态，下次需重新登录。', true);
@@ -408,7 +452,14 @@ async function resetLoginBrowser() {
 
 // saveBrowserCookies 把登录浏览器中的 Cookies 读回并保存。
 async function saveBrowserCookies() {
-    const cfg = collectConfig();
+    if (!state.configLoaded) { showResult($('loginResult'), '设置尚未加载完成，请稍后重试', false); return; }
+    let cfg;
+    try {
+        cfg = collectConfig();
+    } catch (err) {
+        showResult($('loginResult'), errText(err), false);
+        return;
+    }
     // 保存后必须让设置处于 loginbrowser 模式，否则 Cookies 不会被使用。
     if (cfg.cookieMode !== 'loginbrowser') {
         document.querySelector('input[name="cookieMode"][value="loginbrowser"]').checked = true;
@@ -442,16 +493,26 @@ async function clearCookies() {
 // ---------- 视频来源（本地文件 / 在线链接）----------
 
 async function pickVideo() {
-    // 传入当前选中设备：后端据此查询该设备声明的格式，给出真实方案。
-    const v = await call('PickVideo', state.selectedUDN || '');
-    if (!v) return; // 用户取消
-    state.pending = { type: 'file', ...v };
-    renderPending();
+    // 原生文件对话框打开期间用户仍可再次点击；重复调用会叠加对话框。
+    if (state.picking) return;
+    state.picking = true;
+    try {
+        // 传入当前选中设备：后端据此查询该设备声明的格式，给出真实方案。
+        const v = await call('PickVideo', state.selectedUDN || '');
+        if (!v) return; // 用户取消
+        state.pending = { type: 'file', ...v };
+        renderPending();
+    } finally {
+        state.picking = false;
+    }
 }
 
 async function resolveURL() {
+    // 回车也会触发；按钮 disabled 挡不住键盘事件，用状态标记防并发解析。
+    if (state.resolving) return;
     const url = $('urlInput').value.trim();
     if (!url) { toast('请先粘贴视频链接'); return; }
+    state.resolving = true;
     $('btnResolve').disabled = true;
     $('btnResolve').textContent = '解析中…';
     try {
@@ -460,6 +521,7 @@ async function resolveURL() {
         renderPending();
     } catch { /* toast 已提示 */ }
     finally {
+        state.resolving = false;
         $('btnResolve').disabled = false;
         $('btnResolve').textContent = '解析';
     }
@@ -530,7 +592,7 @@ async function cast() {
         const st = p.type === 'file'
             ? await call('Cast', state.selectedUDN, p.path, nameOverride)
             : await call('CastURL', state.selectedUDN, p.url, nameOverride);
-        startControls(st);
+        startControls(st, { live: p.type === 'url' && !!p.isLive });
     } catch { /* toast 已提示 */ }
     finally {
         btn.disabled = false;
@@ -538,15 +600,32 @@ async function cast() {
     }
 }
 
-function startControls(st) {
+const POLL_INTERVAL_MS = 1000;
+const POLL_UNKNOWN_LIMIT = 15; // 连续约 15 秒 UNKNOWN/请求失败后停止轮询
+
+// setSeekEnabled 控制进度条可用性：直播/实时采集没有可拖动的时间轴。
+function setSeekEnabled(enabled) {
+    $('seek').disabled = !enabled;
+    if (enabled) {
+        $('curTime').textContent = '0:00:00';
+        $('durTime').textContent = '0:00:00';
+    } else {
+        $('curTime').textContent = '';
+        $('durTime').textContent = '直播';
+    }
+}
+
+function startControls(st, opts = {}) {
     $('controls').classList.remove('hidden');
     $('castDot').classList.add('on');
     $('castTitle').textContent = `${st.device} · ${st.file}`;
     $('btnPlayPause').textContent = '暂停';
-    if (state.polling) clearInterval(state.polling);
     state.stoppedCount = 0;
-    state.polling = setInterval(poll, 1000);
-    poll();
+    state.unknownCount = 0;
+    state.live = !!opts.live;
+    setSeekEnabled(!state.live);
+    stopPolling(); // 代次 +1，让上一段投屏的响应/定时器全部失效
+    poll(state.pollToken);
     window.go.main.App.GetVolume()
         .then((v) => { $('vol').value = v; })
         .catch(() => { /* 设备可能不支持音量控制 */ });
@@ -558,11 +637,45 @@ function startControls(st) {
         .catch(() => { /* 设备可能不支持静音查询 */ });
 }
 
-async function poll() {
+// stopPolling 停止定时器并让旧响应失效（代次 +1）。
+function stopPolling() {
+    state.pollToken++;
+    if (state.polling) {
+        clearTimeout(state.polling);
+        state.polling = null;
+    }
+}
+
+// schedulePoll 只在上一次 Poll 完成后才排下一次，避免慢设备上 setInterval
+// 叠加出多个并发 SOAP 请求；窗口隐藏（pollPaused）时不排。
+function schedulePoll(token, delay = POLL_INTERVAL_MS) {
+    if (token !== state.pollToken || state.pollPaused) return;
+    if (state.polling) clearTimeout(state.polling);
+    state.polling = setTimeout(() => poll(token), delay);
+}
+
+async function poll(token) {
+    if (token !== state.pollToken || state.pollInFlightToken === token) return;
+    state.pollInFlightToken = token;
+    state.polling = null;
+
     let p;
+    let failed = false;
     try {
         p = await window.go.main.App.Poll();
     } catch {
+        failed = true;
+    }
+    if (state.pollInFlightToken === token) state.pollInFlightToken = 0;
+    if (token !== state.pollToken) return; // 期间已停止或重新投屏
+
+    if (failed) {
+        if (++state.unknownCount >= POLL_UNKNOWN_LIMIT) {
+            stopControls();
+            toast('设备状态查询连续失败，已停止轮询；可重新投屏恢复');
+            return;
+        }
+        schedulePoll(token);
         return;
     }
     if (!p || !p.state) { // 已停止投屏
@@ -571,30 +684,63 @@ async function poll() {
     }
     if (p.state === 'PLAYING' || p.state === 'PAUSED_PLAYBACK') {
         state.stoppedCount = 0;
+        state.unknownCount = 0;
         $('btnPlayPause').textContent = p.state === 'PLAYING' ? '暂停' : '播放';
-        if (!state.scrubbing) {
+        if (!state.scrubbing && !state.live) {
             $('seek').max = Math.max(1, Math.round(p.durationSec));
             $('seek').value = Math.round(p.positionSec);
             $('curTime').textContent = fmtClock(p.positionSec);
             $('durTime').textContent = fmtClock(p.durationSec);
         }
-    } else if (p.state === 'STOPPED' && ++state.stoppedCount >= 3) {
-        // 设备明确停止（连续 3 次）：调后端 StopCast 回收流会话与转码进程，
-        // 只清界面的话会话要等下一次投屏才释放（UNKNOWN 视为暂时无响应，不计数）。
-        stopCast();
+    } else if (p.state === 'STOPPED') {
+        if (++state.stoppedCount >= 3) {
+            // 设备明确停止（连续 3 次）：调后端 StopCast 回收流会话与转码进程。
+            stopCast();
+            return;
+        }
+    } else if (p.state === 'UNKNOWN' || p.state === 'NO_MEDIA_PRESENT' || p.state === 'TRANSITIONING') {
+        // 设备偶发无响应不立刻停；连续多轮才判定失联并停止轮询
+        // （旧实现把 UNKNOWN 当「暂时无响应」无限轮询，设备断电后会一直发请求）。
+        if (++state.unknownCount >= POLL_UNKNOWN_LIMIT) {
+            stopControls();
+            toast('设备连续无响应，已停止轮询；可重新投屏恢复');
+            return;
+        }
+    } else {
+        state.unknownCount = 0;
     }
+    schedulePoll(token);
 }
 
 function stopControls() {
-    if (state.polling) { clearInterval(state.polling); state.polling = null; }
+    stopPolling();
+    state.live = false;
+    setSeekEnabled(true);
+    $('curTime').textContent = '0:00:00';
+    $('durTime').textContent = '0:00:00';
     $('controls').classList.add('hidden');
     $('castDot').classList.remove('on');
 }
 
 async function stopCast() {
-    await call('StopCast').catch(() => {});
+    // 先停轮询再调后端：StopCast 期间旧轮询若继续，会把控制条重新拉回来。
     stopControls();
+    await call('StopCast').catch(() => {});
 }
+
+// 窗口隐藏时暂停轮询（减少后台 IPC/SOAP 请求），恢复可见后继续。
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        state.pollPaused = true;
+        if (state.polling) { clearTimeout(state.polling); state.polling = null; }
+        return;
+    }
+    state.pollPaused = false;
+    if ($('controls').classList.contains('hidden')) return;
+    if (!state.polling && state.pollInFlightToken !== state.pollToken) {
+        poll(state.pollToken);
+    }
+});
 
 // ---------- 摄像头 ----------
 
@@ -654,7 +800,7 @@ async function castCamera() {
     btn.textContent = '正在投屏…';
     try {
         const st = await call('CastCamera', state.selectedUDN, video, $('micSelect').value || '', isScreen, '');
-        startControls(st);
+        startControls(st, { live: true });
         toast((isScreen ? '屏幕' : '摄像头') + '已投屏；实时采集不支持进度拖动');
         if (isScreen) toast('受版权保护的内容会录出黑屏');
     } catch { /* toast 已提示 */ }
@@ -715,7 +861,7 @@ $('btnMute').onclick = async () => {
         $('btnMute').textContent = m ? '已静音' : '音量';
         $('btnMute').classList.toggle('danger', m);
     } catch (err) {
-        toast('静音切换失败: ' + err, 'error');
+        toast('静音切换失败: ' + errText(err), 5000);
     }
 };
 
