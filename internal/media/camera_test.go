@@ -142,6 +142,12 @@ func TestCameraInputArgsCrossPlatform(t *testing.T) {
 	if !containsAll(linuxCam, []string{"-f", "v4l2", "-video_size", "1280x720", "-i", "/dev/video0"}) {
 		t.Errorf("Linux 摄像头采集参数异常: %v", linuxCam)
 	}
+
+	// Linux 摄像头 + PulseAudio 麦克风
+	linuxMic := cameraInputArgsForOS(&CameraSource{VideoDevice: "/dev/video0", AudioDevice: "alsa_input.test"}, "linux")
+	if !containsAll(linuxMic, []string{"-f", "v4l2", "-i", "/dev/video0", "-f", "pulse", "-i", "alsa_input.test"}) {
+		t.Errorf("Linux 麦克风采集参数异常: %v", linuxMic)
+	}
 }
 
 // TestParseAVFoundationDevicesEmpty 无 avfoundation 输出（如 ffmpeg 缺失
@@ -152,6 +158,39 @@ func TestParseAVFoundationDevicesEmpty(t *testing.T) {
 	}
 	if devs := parseAVFoundationDevices(""); len(devs) != 0 {
 		t.Errorf("空输出不应解析出设备: %+v", devs)
+	}
+}
+
+func TestParsePulseSources(t *testing.T) {
+	out := "0\talsa_input.pci-0000_00_1f.3.analog-stereo\tmodule-alsa-card.c\ts16le 2ch 48000Hz\tRUNNING\n" +
+		"1\talsa_output.pci-0000_00_1f.3.analog-stereo.monitor\tmodule-alsa-card.c\ts16le 2ch 48000Hz\tIDLE\n" +
+		"\n" +
+		"bad line without tabs\n" +
+		"2\talsa_input.pci-0000_00_1f.3.analog-stereo\tmodule-alsa-card.c\ts16le 2ch 48000Hz\tSUSPENDED\n"
+	devs := parsePulseSources(out)
+	if len(devs) != 2 {
+		t.Fatalf("应解析出 2 个音频输入源（去重后），实际 %d: %+v", len(devs), devs)
+	}
+	want := []struct {
+		index string
+		name  string
+	}{
+		{"alsa_input.pci-0000_00_1f.3.analog-stereo", "麦克风（alsa_input.pci-0000_00_1f.3.analog-stereo）"},
+		{"alsa_output.pci-0000_00_1f.3.analog-stereo.monitor", "系统声音回环（alsa_output.pci-0000_00_1f.3.analog-stereo.monitor）"},
+	}
+	for i, w := range want {
+		d := devs[i]
+		if d.Kind != "audio" || d.Index != w.index || d.Name != w.name || d.Screen {
+			t.Errorf("第 %d 项音频设备不匹配: got %+v, want index=%q name=%q", i, d, w.index, w.name)
+		}
+	}
+}
+
+func TestParsePulseSourcesEmpty(t *testing.T) {
+	for _, out := range []string{"", "pactl: command not found\n", "0\n1\n"} {
+		if devs := parsePulseSources(out); len(devs) != 0 {
+			t.Errorf("无效输出不应解析出设备: out=%q got=%+v", out, devs)
+		}
 	}
 }
 
