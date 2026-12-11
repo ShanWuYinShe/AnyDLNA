@@ -746,17 +746,23 @@ document.addEventListener('visibilitychange', () => {
 // ---------- 摄像头 ----------
 
 // fillSourceSelect 用检测到的设备填充下拉；无设备时显示占位并禁用。
-function fillSourceSelect(sel, items, emptyLabel) {
+function fillSourceSelect(sel, items, emptyLabel, withEmpty = false) {
     sel.innerHTML = '';
-    if (!items.length) {
+    const addEmpty = () => {
         const opt = document.createElement('option');
         opt.value = '';
         opt.textContent = emptyLabel;
         sel.appendChild(opt);
+    };
+    if (!items.length) {
+        addEmpty();
         sel.disabled = true;
         return;
     }
     sel.disabled = false;
+    // 麦克风可以「不使用」：即使检测到设备也保留空选项并默认选中，
+    // 避免仅想投画面时被动采集声音，或无法关闭上一次选择的麦克风。
+    if (withEmpty) addEmpty();
     items.forEach((d) => {
         const opt = document.createElement('option');
         opt.value = d.index;
@@ -779,7 +785,7 @@ async function listCameras() {
         ));
         const mics = devs.filter((d) => d.kind === 'audio');
         fillSourceSelect($('cameraSelect'), cams, '未检测到采集设备');
-        fillSourceSelect($('micSelect'), mics, '不使用麦克风');
+        fillSourceSelect($('micSelect'), mics, '不使用麦克风', true);
         $('btnCastCamera').disabled = cams.length === 0;
         if (!cams.length) toast('未检测到摄像头或屏幕：请确认已连接并在系统权限中允许');
     } catch { /* toast 已提示 */ }
