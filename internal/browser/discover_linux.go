@@ -17,6 +17,3 @@ func platformBrowserPaths() []string {
 		"/var/lib/flatpak/exports/bin/org.chromium.Chromium",
 	}
 }
-
-// platformBrowserGlobs Linux 下无版本化目录需要匹配。
-func platformBrowserGlobs() []string { return nil }

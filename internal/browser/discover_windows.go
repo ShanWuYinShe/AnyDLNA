@@ -21,6 +21,3 @@ func platformBrowserPaths() []string {
 	}
 	return out
 }
-
-// platformBrowserGlobs Windows 下无版本化目录需要匹配。
-func platformBrowserGlobs() []string { return nil }
