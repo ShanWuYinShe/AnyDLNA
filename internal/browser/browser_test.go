@@ -167,6 +167,14 @@ func TestAvailablePathsExist(t *testing.T) {
 	}
 }
 
+func TestPlatformBrowserPathsDoNotUseAutomationCaches(t *testing.T) {
+	for _, path := range platformBrowserPaths() {
+		if strings.Contains(path, ".agent-browser") {
+			t.Errorf("浏览器发现不应依赖自动化工具缓存: %s", path)
+		}
+	}
+}
+
 // TestCandidateOrderHonoursEnv 确认 ANYDLNA_BROWSER_PATH 优先。
 func TestCandidateOrderHonoursEnv(t *testing.T) {
 	custom := "/tmp/custom-browser-for-test"

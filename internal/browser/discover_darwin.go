@@ -20,11 +20,3 @@ func platformBrowserPaths() []string {
 		home + "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
 	}
 }
-
-// platformBrowserGlobs 返回需要通配符匹配的路径。
-func platformBrowserGlobs() []string {
-	home, _ := os.UserHomeDir()
-	return []string{
-		home + "/.agent-browser/browsers/*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-	}
-}

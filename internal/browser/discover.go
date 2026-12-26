@@ -48,15 +48,6 @@ func candidates() []candidate {
 	for _, p := range platformBrowserPaths() {
 		add(filepath.Base(p), p)
 	}
-	for _, pattern := range platformBrowserGlobs() {
-		matches, err := filepath.Glob(pattern)
-		if err != nil {
-			continue
-		}
-		for _, m := range matches {
-			add(filepath.Base(m), m)
-		}
-	}
 	return out
 }
 
